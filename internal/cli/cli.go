@@ -232,6 +232,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	jobs := fsFlags.Int("j", defaultJobs, "number of concurrent projects to sync")
 	depth := fsFlags.Int("depth", 1, "shallow depth (default: 1; -depth 1 is ignored)")
 	unshallow := fsFlags.Bool("unshallow", false, "fetch full history (unshallow existing shallow repos)")
+	force := fsFlags.Bool("force", false, "re-sync projects even if already marked complete")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
@@ -302,6 +303,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Jobs:         *jobs,
 		Depth:        effectiveDepth,
 		Unshallow:    *unshallow || effectiveDepth == 0,
+		Force:        *force,
 		UseFilter:    !*noFilter,
 		WantBlobless: *wantBlobless,
 		StallTimeout: *stall,

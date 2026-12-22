@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,7 @@ type Options struct {
 	Jobs         int
 	Depth        int
 	Unshallow    bool
+	Force        bool
 	UseFilter    bool
 	WantBlobless bool
 	StallTimeout time.Duration
@@ -147,6 +149,67 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 	return summary, nil
 }
 
+const syncedMarkerFile = "repo-synced.json"
+
+type syncedMarker struct {
+	RemoteURL string `json:"remote_url"`
+	Revision  string `json:"revision"`
+	Depth     int    `json:"depth"` // 0 = full history
+	Blobless  bool   `json:"blobless"`
+	TargetOID string `json:"target_oid,omitempty"`
+}
+
+func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantBlobless bool) bool {
+	// Never skip if an incomplete resumable state exists.
+	if _, err := os.Stat(filepath.Join(gitDir, resumable.StateFilename)); err == nil {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, syncedMarkerFile))
+	if err != nil {
+		return false
+	}
+	var m syncedMarker
+	if err := json.Unmarshal(data, &m); err != nil {
+		return false
+	}
+	if m.RemoteURL != p.RemoteURL || m.Revision != p.Revision {
+		return false
+	}
+	// Full history (0) satisfies any depth request.
+	depthOK := m.Depth == 0 || (wantDepth > 0 && m.Depth >= wantDepth)
+	if !depthOK {
+		return false
+	}
+	// If the caller wants blobs now, do not skip a blobless sync.
+	if m.Blobless && !wantBlobless {
+		return false
+	}
+	return true
+}
+
+func writeSyncedMarker(gitDir string, m syncedMarker) error {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(gitDir, syncedMarkerFile)
+	tmp, err := os.CreateTemp(gitDir, syncedMarkerFile+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
 func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Options, logW io.Writer) (int, error) {
 	start := time.Now()
 	worktree := filepath.Join(topDir, filepath.FromSlash(p.Path))
@@ -158,6 +221,24 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 		if opts.Verbose && !opts.Quiet {
 			_, _ = fmt.Fprintf(logW, "[%s] [v] "+format+"\n", append([]any{p.Path}, args...)...)
 		}
+	}
+
+	depth := opts.Depth
+	if opts.Unshallow {
+		depth = 0
+	} else if depth == 0 {
+		if p.CloneDepth > 0 {
+			depth = p.CloneDepth
+		} else {
+			depth = 1
+		}
+	}
+
+	// Fast-skip already completed projects with zero network requests so
+	// resuming at e.g. 90% jumps instantly to the remaining 10%.
+	if !opts.Force && canFastSkip(gitDir, p, depth, opts.WantBlobless) {
+		vlogf("fast-skip: already synced (use -force to re-sync)")
+		return 0, nil
 	}
 
 	if err := os.MkdirAll(worktree, 0o755); err != nil {
@@ -185,17 +266,6 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 
 	if err := ensureRemote(ctx, worktree, p.RemoteName, p.RemoteURL); err != nil {
 		return 0, err
-	}
-
-	depth := opts.Depth
-	if opts.Unshallow {
-		depth = 0
-	} else if depth == 0 {
-		if p.CloneDepth > 0 {
-			depth = p.CloneDepth
-		} else {
-			depth = 1
-		}
 	}
 
 	refspecs := buildRefSpecs(p)
@@ -255,6 +325,17 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	if err := applyLinksAndCopies(topDir, worktree, p); err != nil {
 		return drops, err
 	}
+	targetOID := ""
+	if st != nil {
+		targetOID = st.TargetOID
+	}
+	_ = writeSyncedMarker(gitDir, syncedMarker{
+		RemoteURL: p.RemoteURL,
+		Revision:  p.Revision,
+		Depth:     depth,
+		Blobless:  opts.WantBlobless,
+		TargetOID: targetOID,
+	})
 	vlogf("sync done in %s (drops=%d)", time.Since(start).Round(time.Millisecond), drops)
 
 	return drops, nil

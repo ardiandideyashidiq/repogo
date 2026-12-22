@@ -97,6 +97,20 @@ func TestSyncEndToEndLocalRepoAndAlternates(t *testing.T) {
 		t.Fatalf("expected default shallow commit count 1, got %s", commitCount)
 	}
 
+	// Marker written -> second sync must fast-skip cleanly.
+	markerPath := filepath.Join(wt, ".git", syncedMarkerFile)
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected synced marker at %s: %v", markerPath, err)
+	}
+	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false) {
+		t.Fatalf("expected canFastSkip=true for completed project")
+	}
+	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 0, false) {
+		t.Fatalf("expected canFastSkip=false when unshallow (depth=0) requested")
+	}
+
+	// Unshallow fetches full history (all 3 commits).
+
 	// Unshallow fetches full history (all 3 commits).
 	_, err = Sync(context.Background(), m, Options{
 		TopDir:       wsDir,
