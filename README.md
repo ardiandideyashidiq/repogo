@@ -17,7 +17,30 @@ If a remote does not support `--filter=blob:none`, it automatically falls back t
 
 ## Install
 
-Download a prebuilt static binary from [Releases](https://github.com/ardiandideyashidiq/repogo/releases), or build from source (requires Go 1.27+):
+### Prebuilt binary (recommended, Linux amd64 / arm64)
+
+The installer resumes interrupted downloads, verifies SHA-256 against `SHA256SUMS.txt`, and installs to `~/.local/bin` without root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ardiandideyashidiq/repogo/main/install.sh | sh
+```
+
+Optional environment variables:
+
+```sh
+REPOGO_VERSION=v0.1.0 REPOGO_BIN_DIR=/usr/local/bin \
+  curl -fsSL https://raw.githubusercontent.com/ardiandideyashidiq/repogo/main/install.sh | sh
+```
+
+You can also download binaries directly from [Releases](https://github.com/ardiandideyashidiq/repogo/releases).
+
+### Install via `go install` (requires Go 1.27+)
+
+```bash
+go install github.com/ardiandideyashidiq/repogo/cmd/repogo@latest
+```
+
+### Build from source
 
 ```bash
 git clone https://github.com/ardiandideyashidiq/repogo.git
