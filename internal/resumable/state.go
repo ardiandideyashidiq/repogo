@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 )
 
-// StateFilename is stored under each project's object directory while a
-// resumable fetch is in progress.
+// StateFilename is stored under each project's .git directory (keyed per
+// worktree path so projects sharing a remote name never race).
 const StateFilename = "repo-resumable.json"
 
 // Phase constants matching the 4-phase sabr-inspired state machine.
@@ -29,6 +29,7 @@ type State struct {
 	BlobBatch     int    `json:"blob_batch"`
 	BlobsFetched  int    `json:"blobs_fetched"`
 	DropsSurvived int    `json:"drops_survived"`
+	TargetOID     string `json:"target_oid,omitempty"`
 }
 
 // DefaultState returns a fresh initial State for the given remote and depth.

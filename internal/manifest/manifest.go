@@ -2,9 +2,12 @@ package manifest
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -58,12 +61,13 @@ type Manifest struct {
 	Projects []Project
 }
 
-type xmlManifest struct {
-	Remotes  []Remote    `xml:"remote"`
-	Defaults []Default   `xml:"default"`
-	Projects []xmlProj   `xml:"project"`
-	Removes  []xmlRemove `xml:"remove-project"`
-	Includes []xmlInc    `xml:"include"`
+// ParseOptions controls manifest resolution.
+type ParseOptions struct {
+	// ManifestURL is the origin URL of the manifest repository, used to
+	// resolve relative remote fetch URLs such as fetch="..".
+	ManifestURL string
+	// IncludeNotDefault includes projects tagged with groups="notdefault".
+	IncludeNotDefault bool
 }
 
 type xmlProj struct {
@@ -87,21 +91,24 @@ type xmlInc struct {
 	Name string `xml:"name,attr"`
 }
 
-// ParseFile loads a manifest XML file and resolves all <include> and
-// <remove-project> directives recursively.
-func ParseFile(path string) (*Manifest, error) {
-	absPath, err := filepath.Abs(path)
+// ParseFile loads a manifest XML file using default options.
+func ParseFile(manifestPath string) (*Manifest, error) {
+	return ParseFileWithOptions(manifestPath, ParseOptions{})
+}
+
+// ParseFileWithOptions loads a manifest XML file and resolves all <include>
+// (relative to the including file), <remove-project>, relative remote URLs,
+// and default group filtering.
+func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, error) {
+	absPath, err := filepath.Abs(manifestPath)
 	if err != nil {
 		return nil, err
 	}
-	baseDir := filepath.Dir(absPath)
 
 	m := &Manifest{
 		Remotes: make(map[string]Remote),
 	}
 	var rawProjects []xmlProj
-	removesByName := make(map[string]bool)
-	removesByPath := make(map[string]bool)
 	visited := make(map[string]bool)
 
 	var walk func(file string) error
@@ -120,13 +127,12 @@ func ParseFile(path string) (*Manifest, error) {
 			return fmt.Errorf("read manifest %s: %w", clean, err)
 		}
 
-		// Parse in document order so <include> interleaved with <remove-project>
-		// behaves predictably.
+		currentDir := filepath.Dir(clean)
 		dec := xml.NewDecoder(strings.NewReader(string(data)))
 		for {
 			tok, err := dec.Token()
 			if err != nil {
-				if err.Error() == "EOF" {
+				if errors.Is(err, io.EOF) {
 					break
 				}
 				return fmt.Errorf("parse manifest %s: %w", clean, err)
@@ -172,14 +178,7 @@ func ParseFile(path string) (*Manifest, error) {
 				if err := dec.DecodeElement(&r, &se); err != nil {
 					return err
 				}
-				if r.Name != "" {
-					removesByName[r.Name] = true
-					// Remove any previously declared matching projects so a
-					// later re-declaration (override) stays intact.
-					rawProjects = filterOut(rawProjects, r.Name, r.Path)
-				}
-				if r.Path != "" {
-					removesByPath[r.Path] = true
+				if r.Name != "" || r.Path != "" {
 					rawProjects = filterOut(rawProjects, r.Name, r.Path)
 				}
 			case "include":
@@ -188,7 +187,7 @@ func ParseFile(path string) (*Manifest, error) {
 					return err
 				}
 				if inc.Name != "" {
-					incPath := filepath.Join(baseDir, inc.Name)
+					incPath := filepath.Join(currentDir, inc.Name)
 					if err := walk(incPath); err != nil {
 						return err
 					}
@@ -202,13 +201,11 @@ func ParseFile(path string) (*Manifest, error) {
 		return nil, err
 	}
 
-	// Keep lint quiet about unused xmlManifest helper struct if needed.
-	_ = xmlManifest{}
-	_ = removesByName
-	_ = removesByPath
-
 	for _, rp := range rawProjects {
 		if rp.Name == "" {
+			continue
+		}
+		if !opts.IncludeNotDefault && hasGroup(rp.Groups, "notdefault") {
 			continue
 		}
 		pPath := rp.Path
@@ -242,7 +239,7 @@ func ParseFile(path string) (*Manifest, error) {
 		}
 		syncC := rp.SyncC == "true" || (rp.SyncC == "" && m.Default.SyncC == "true")
 
-		remoteURL := joinRemoteURL(rem.Fetch, rp.Name)
+		remoteURL := ResolveRemoteURL(opts.ManifestURL, rem.Fetch, rp.Name)
 		m.Projects = append(m.Projects, Project{
 			Name:       rp.Name,
 			Path:       pPath,
@@ -260,33 +257,65 @@ func ParseFile(path string) (*Manifest, error) {
 	return m, nil
 }
 
-func filterOut(projects []xmlProj, name, path string) []xmlProj {
+func hasGroup(groups, target string) bool {
+	for _, g := range strings.Split(groups, ",") {
+		if strings.TrimSpace(g) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func filterOut(projects []xmlProj, name, pPath string) []xmlProj {
 	out := projects[:0]
 	for _, p := range projects {
-		pPath := p.Path
-		if pPath == "" {
-			pPath = p.Name
+		curPath := p.Path
+		if curPath == "" {
+			curPath = p.Name
 		}
-		if name != "" && p.Name != name {
+		nameMatch := name != "" && p.Name == name
+		pathMatch := pPath != "" && curPath == pPath
+		if name != "" && pPath != "" {
+			if nameMatch && pathMatch {
+				continue
+			}
 			out = append(out, p)
 			continue
 		}
-		if path != "" && pPath != path {
-			out = append(out, p)
+		if nameMatch || pathMatch {
 			continue
 		}
-		if name == "" && path == "" {
-			out = append(out, p)
-		}
+		out = append(out, p)
 	}
 	return out
 }
 
-func joinRemoteURL(fetch, name string) string {
-	fetch = strings.TrimRight(fetch, "/")
+// ResolveRemoteURL combines a remote's fetch attribute (including relative
+// values such as "..") with the project name, resolving relative fetches
+// against manifestURL.
+func ResolveRemoteURL(manifestURL, fetch, name string) string {
+	fetch = strings.TrimSpace(fetch)
 	name = strings.TrimLeft(name, "/")
+
+	// Absolute remote URL (https://..., ssh://..., file://..., git://...)
 	if u, err := url.Parse(fetch); err == nil && u.Scheme != "" {
-		return fetch + "/" + name
+		return strings.TrimRight(fetch, "/") + "/" + name
 	}
-	return fetch + "/" + name
+
+	// Relative remote URL (e.g. fetch=".." or fetch=".")
+	if manifestURL != "" {
+		if base, err := url.Parse(manifestURL); err == nil && base.Scheme != "" {
+			refPath := path.Clean(path.Join(path.Dir(base.Path), fetch))
+			if !strings.HasPrefix(refPath, "/") {
+				refPath = "/" + refPath
+			}
+			base.Path = refPath
+			base.RawQuery = ""
+			base.Fragment = ""
+			resolved := strings.TrimRight(base.String(), "/")
+			return resolved + "/" + name
+		}
+	}
+
+	return strings.TrimRight(fetch, "/") + "/" + name
 }

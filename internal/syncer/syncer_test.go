@@ -23,7 +23,7 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func TestSyncEndToEndLocalRepo(t *testing.T) {
+func TestSyncEndToEndLocalRepoAndAlternates(t *testing.T) {
 	tmp := t.TempDir()
 	srcDir := filepath.Join(tmp, "src")
 	bareDir := filepath.Join(tmp, "origin.git")
@@ -31,7 +31,6 @@ func TestSyncEndToEndLocalRepo(t *testing.T) {
 	_ = os.MkdirAll(srcDir, 0o755)
 	_ = os.MkdirAll(wsDir, 0o755)
 
-	// Build a local repo with 3 commits.
 	runGit(t, srcDir, "init", "-b", "main")
 	runGit(t, srcDir, "config", "user.email", "test@example.com")
 	runGit(t, srcDir, "config", "user.name", "Tester")
@@ -41,7 +40,10 @@ func TestSyncEndToEndLocalRepo(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(srcDir, "hello.txt"), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		runGit(t, srcDir, "add", "hello.txt")
+		if err := os.WriteFile(filepath.Join(srcDir, "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, srcDir, "add", "hello.txt", "run.sh")
 		runGit(t, srcDir, "commit", "-m", "commit "+string(rune('0'+i)))
 	}
 	expectedHEAD := runGit(t, srcDir, "rev-parse", "HEAD")
@@ -56,8 +58,11 @@ func TestSyncEndToEndLocalRepo(t *testing.T) {
 				RemoteName: "origin",
 				RemoteURL:  "file://" + bareDir,
 				Revision:   "main",
-				CopyFiles:  []manifest.CopyFile{{Src: "hello.txt", Dest: "COPIED.txt"}},
-				LinkFiles:  []manifest.LinkFile{{Src: "hello.txt", Dest: "LINKED.txt"}},
+				CopyFiles: []manifest.CopyFile{
+					{Src: "hello.txt", Dest: "COPIED.txt"},
+					{Src: "run.sh", Dest: "COPIED.sh"},
+				},
+				LinkFiles: []manifest.LinkFile{{Src: "hello.txt", Dest: "LINKED.txt"}},
 			},
 		},
 	}
@@ -75,17 +80,37 @@ func TestSyncEndToEndLocalRepo(t *testing.T) {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 
-	gotHEAD := runGit(t, filepath.Join(wsDir, "demo", "proj"), "rev-parse", "HEAD")
+	// Plain git commands must work inside the synced worktree via alternates!
+	wt := filepath.Join(wsDir, "demo", "proj")
+	gotHEAD := runGit(t, wt, "rev-parse", "HEAD")
 	if gotHEAD != expectedHEAD {
 		t.Fatalf("HEAD mismatch: got %s, want %s", gotHEAD, expectedHEAD)
+	}
+	statusOut := runGit(t, wt, "status", "--short")
+	if statusOut != "" {
+		t.Fatalf("expected clean git status via alternates, got %q", statusOut)
 	}
 
 	copied, err := os.ReadFile(filepath.Join(wsDir, "COPIED.txt"))
 	if err != nil || string(copied) != strings.Repeat("line\n", 3) {
 		t.Fatalf("unexpected copied file content: %q (err=%v)", string(copied), err)
 	}
+	shInfo, err := os.Stat(filepath.Join(wsDir, "COPIED.sh"))
+	if err != nil || shInfo.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable bit preserved on COPIED.sh, got mode=%v (err=%v)", shInfo.Mode(), err)
+	}
 	linkTarget, err := os.Readlink(filepath.Join(wsDir, "LINKED.txt"))
 	if err != nil || !strings.HasSuffix(linkTarget, "hello.txt") {
 		t.Fatalf("unexpected link target: %q (err=%v)", linkTarget, err)
+	}
+}
+
+func TestSafeJoinRejectsTraversal(t *testing.T) {
+	root := t.TempDir()
+	if _, err := safeJoin(root, "../escape"); err == nil {
+		t.Fatalf("expected path traversal error")
+	}
+	if _, err := safeJoin(root, "/etc/passwd"); err == nil {
+		t.Fatalf("expected absolute path error")
 	}
 }

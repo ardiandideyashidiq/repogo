@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -129,11 +130,12 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	worktree := filepath.Join(topDir, filepath.FromSlash(p.Path))
 	gitDir := filepath.Join(worktree, ".git")
 	objDir := filepath.Join(topDir, ".repo", "project-objects", filepath.FromSlash(p.Name)+".git")
+	sharedObjects := filepath.Join(objDir, "objects")
 
 	if err := os.MkdirAll(worktree, 0o755); err != nil {
 		return 0, fmt.Errorf("mkdir worktree %s: %w", worktree, err)
 	}
-	if err := os.MkdirAll(filepath.Join(objDir, "objects"), 0o755); err != nil {
+	if err := os.MkdirAll(sharedObjects, 0o755); err != nil {
 		return 0, fmt.Errorf("mkdir objdir %s: %w", objDir, err)
 	}
 
@@ -144,6 +146,12 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 		}); err != nil {
 			return 0, fmt.Errorf("git init %s: %w", p.Path, err)
 		}
+	}
+
+	// Wire objects/info/alternates so plain git commands (git status, git log,
+	// git diff) work seamlessly inside every synced project worktree.
+	if err := ensureAlternates(gitDir, sharedObjects); err != nil {
+		return 0, err
 	}
 
 	if err := ensureRemote(ctx, worktree, p.RemoteName, p.RemoteURL); err != nil {
@@ -162,7 +170,7 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	}
 
 	st, err := resumable.Fetch(ctx, resumable.Config{
-		ProjectName:  p.Name,
+		ProjectName:  p.Path,
 		GitDir:       gitDir,
 		ObjDir:       objDir,
 		RemoteName:   p.RemoteName,
@@ -184,21 +192,26 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 		return drops, err
 	}
 
-	// Checkout FETCH_HEAD with lazy fetch disabled so nothing silently triggers
-	// a one-shot download.
+	checkoutTarget := "FETCH_HEAD"
+	if st != nil && st.TargetOID != "" {
+		checkoutTarget = st.TargetOID
+	}
+
+	// Checkout exact target OID with lazy fetch disabled so nothing silently
+	// triggers a one-shot download.
 	checkoutEnv := append(os.Environ(),
 		"GIT_DIR="+gitDir,
 		"GIT_WORK_TREE="+worktree,
-		"GIT_OBJECT_DIRECTORY="+filepath.Join(objDir, "objects"),
+		"GIT_OBJECT_DIRECTORY="+sharedObjects,
 		"GIT_NO_LAZY_FETCH=1",
 	)
-	res, err := gitexec.RunWithWatchdog(ctx, []string{"checkout", "--quiet", "--force", "FETCH_HEAD"}, gitexec.Options{
+	res, err := gitexec.RunWithWatchdog(ctx, []string{"checkout", "--quiet", "--force", checkoutTarget}, gitexec.Options{
 		Dir:          worktree,
 		Env:          checkoutEnv,
 		StallTimeout: 60 * time.Second,
 	})
 	if err != nil || res.ExitCode != 0 {
-		return drops, fmt.Errorf("checkout %s: %s", p.Path, res.Output)
+		return drops, fmt.Errorf("checkout %s (%s): %s", p.Path, checkoutTarget, res.Output)
 	}
 
 	if err := applyLinksAndCopies(topDir, worktree, p); err != nil {
@@ -206,6 +219,36 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	}
 
 	return drops, nil
+}
+
+// EnsureAlternates writes sharedObjects into <gitDir>/objects/info/alternates.
+func EnsureAlternates(gitDir, sharedObjects string) error {
+	return ensureAlternates(gitDir, sharedObjects)
+}
+
+func ensureAlternates(gitDir, sharedObjects string) error {
+	absShared, err := filepath.Abs(sharedObjects)
+	if err != nil {
+		return err
+	}
+	infoDir := filepath.Join(gitDir, "objects", "info")
+	if err := os.MkdirAll(infoDir, 0o755); err != nil {
+		return err
+	}
+	altPath := filepath.Join(infoDir, "alternates")
+	existing, _ := os.ReadFile(altPath)
+	for _, line := range strings.Split(string(existing), "\n") {
+		if strings.TrimSpace(line) == absShared {
+			return nil
+		}
+	}
+	var next string
+	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
+		next = string(existing) + "\n" + absShared + "\n"
+	} else {
+		next = string(existing) + absShared + "\n"
+	}
+	return os.WriteFile(altPath, []byte(next), 0o644)
 }
 
 func ensureRemote(ctx context.Context, worktree, remoteName, remoteURL string) error {
@@ -235,8 +278,15 @@ func buildRefSpecs(p manifest.Project) []string {
 	if rev == "" {
 		return []string{"+refs/heads/*:refs/remotes/" + p.RemoteName + "/*"}
 	}
+	if strings.HasPrefix(rev, "refs/tags/") {
+		return []string{"+" + rev + ":" + rev}
+	}
+	if strings.HasPrefix(rev, "refs/heads/") {
+		branch := strings.TrimPrefix(rev, "refs/heads/")
+		return []string{"+" + rev + ":refs/remotes/" + p.RemoteName + "/" + branch}
+	}
 	if strings.HasPrefix(rev, "refs/") {
-		return []string{"+" + rev + ":refs/remotes/" + p.RemoteName + "/" + filepath.Base(rev)}
+		return []string{"+" + rev + ":refs/remotes/" + p.RemoteName + "/" + path.Base(rev)}
 	}
 	if isCommitSHA(rev) {
 		return []string{rev}
@@ -245,7 +295,7 @@ func buildRefSpecs(p manifest.Project) []string {
 }
 
 func isCommitSHA(s string) bool {
-	if len(s) != 40 {
+	if len(s) != 40 && len(s) != 64 {
 		return false
 	}
 	for _, r := range s {
@@ -260,24 +310,52 @@ func isLocalRemote(u string) bool {
 	return strings.HasPrefix(u, "/") || strings.HasPrefix(u, "file://")
 }
 
+func safeJoin(root, rel string) (string, error) {
+	cleaned := filepath.Clean(filepath.FromSlash(rel))
+	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root %s: %q", root, rel)
+	}
+	target := filepath.Join(root, cleaned)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root %s: %q", root, rel)
+	}
+	return target, nil
+}
+
 func applyLinksAndCopies(topDir, worktree string, p manifest.Project) error {
 	for _, cf := range p.CopyFiles {
-		src := filepath.Join(worktree, filepath.FromSlash(cf.Src))
-		dst := filepath.Join(topDir, filepath.FromSlash(cf.Dest))
+		src, err := safeJoin(worktree, cf.Src)
+		if err != nil {
+			return fmt.Errorf("copyfile src: %w", err)
+		}
+		dst, err := safeJoin(topDir, cf.Dest)
+		if err != nil {
+			return fmt.Errorf("copyfile dest: %w", err)
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		data, err := os.ReadFile(src)
-		if err != nil {
+		if err := copyFilePreserveMode(src, dst); err != nil {
 			return fmt.Errorf("copyfile %s -> %s: %w", src, dst, err)
-		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			return err
 		}
 	}
 	for _, lf := range p.LinkFiles {
-		src := filepath.Join(worktree, filepath.FromSlash(lf.Src))
-		dst := filepath.Join(topDir, filepath.FromSlash(lf.Dest))
+		src, err := safeJoin(worktree, lf.Src)
+		if err != nil {
+			return fmt.Errorf("linkfile src: %w", err)
+		}
+		dst, err := safeJoin(topDir, lf.Dest)
+		if err != nil {
+			return fmt.Errorf("linkfile dest: %w", err)
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
@@ -291,4 +369,26 @@ func applyLinksAndCopies(topDir, worktree string, p manifest.Project) error {
 		}
 	}
 	return nil
+}
+
+func copyFilePreserveMode(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }

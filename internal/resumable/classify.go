@@ -10,8 +10,8 @@ import (
 type ErrorKind int
 
 const (
-	// KindTransient represents network drops, EOFs, stalls, or HTTP 429s that
-	// should be retried with adaptive step reduction.
+	// KindTransient represents network drops, EOFs, DNS/TLS glitches, stalls,
+	// HTTP 429/5xx, or lock contention that should be retried.
 	KindTransient ErrorKind = iota
 	// KindNoFilter indicates the remote does not support --filter=blob:none.
 	KindNoFilter
@@ -26,12 +26,15 @@ var fatalPatterns = []string{
 	"permission denied (publickey",
 	"repository not found",
 	"does not appear to be a git repository",
-	"fatal: repository '",
 	"couldn't find remote ref",
 	"invalid username or token",
 	"403 forbidden",
+	"http 403",
+	"http 404",
 	"404 not found",
-	"not found",
+	"requested url returned error: 404",
+	"requested url returned error: 403",
+	"does not exist",
 }
 
 var noFilterPatterns = []string{
@@ -53,10 +56,21 @@ func Classify(output string, exitCode int) ErrorKind {
 	}
 	for _, p := range fatalPatterns {
 		if strings.Contains(low, p) {
-			if !strings.Contains(low, "connection") && !strings.Contains(low, "timed out") {
-				return KindFatal
+			// Guard against transient connection resets or timeouts that
+			// happen to mention generic phrases.
+			if strings.Contains(low, "connection reset") ||
+				strings.Contains(low, "timed out") ||
+				strings.Contains(low, "could not resolve host") {
+				return KindTransient
 			}
+			return KindFatal
 		}
+	}
+	// Repository URL errors are fatal only when explicitly saying not found /
+	// does not exist, never for DNS/TLS/502/503 glitches.
+	if strings.Contains(low, "fatal: repository '") &&
+		(strings.Contains(low, "' not found") || strings.Contains(low, "' does not exist")) {
+		return KindFatal
 	}
 	if exitCode < 0 {
 		return KindFatal

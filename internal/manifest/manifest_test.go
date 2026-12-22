@@ -3,29 +3,55 @@ package manifest
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
+func TestResolveRemoteURL(t *testing.T) {
+	got := ResolveRemoteURL(
+		"https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git",
+		"..",
+		"LineageOS/android_bootable_recovery",
+	)
+	want := "https://github.com/LineageOS/android_bootable_recovery"
+	if got != want {
+		t.Fatalf("ResolveRemoteURL(..) = %q, want %q", got, want)
+	}
+
+	abs := ResolveRemoteURL(
+		"https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git",
+		"https://android.googlesource.com",
+		"platform/bionic",
+	)
+	if abs != "https://android.googlesource.com/platform/bionic" {
+		t.Fatalf("ResolveRemoteURL(abs) = %q", abs)
+	}
+}
+
 func TestParseFileWithIncludeRemoveAndOverride(t *testing.T) {
 	dir := t.TempDir()
+	sub := filepath.Join(dir, "snippets")
+	_ = os.MkdirAll(sub, 0o755)
 
 	base := `<?xml version="1.0" encoding="UTF-8"?>
 <manifest>
   <remote name="aosp" fetch="https://example.com/aosp" revision="main" />
-  <remote name="fork" fetch="https://example.com/fork" revision="lineage-23.2" />
+  <remote name="github" fetch=".." revision="lineage-23.2" />
   <default remote="aosp" revision="main" />
 
   <project path="build/make" name="platform/build" />
   <project path="packages/apps/Unused" name="platform/packages/apps/Unused" />
-  <project path="bootable/recovery" name="platform/bootable/recovery" />
+  <project path="prebuilts/darwin" name="platform/prebuilts/darwin" groups="notdefault,darwin" />
+  <project path="bootable/recovery" name="LineageOS/android_bootable_recovery" remote="github" />
 
-  <include name="overlay.xml" />
+  <include name="snippets/overlay.xml" />
 </manifest>`
 
+	// Sibling include inside snippets/ tests relative-to-current-file resolution.
 	overlay := `<?xml version="1.0" encoding="UTF-8"?>
 <manifest>
   <remove-project name="platform/build" />
-  <project path="build/make" name="android_build" remote="fork" revision="lineage-23.2">
+  <project path="build/make" name="android_build" remote="github" revision="lineage-23.2">
     <copyfile src="core/root.mk" dest="Makefile" />
     <linkfile src="envsetup.sh" dest="build/envsetup.sh" />
   </project>
@@ -40,18 +66,21 @@ func TestParseFileWithIncludeRemoveAndOverride(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "default.xml"), []byte(base), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "overlay.xml"), []byte(overlay), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sub, "overlay.xml"), []byte(overlay), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "remove.xml"), []byte(remove), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sub, "remove.xml"), []byte(remove), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	m, err := ParseFile(filepath.Join(dir, "default.xml"))
+	m, err := ParseFileWithOptions(filepath.Join(dir, "default.xml"), ParseOptions{
+		ManifestURL: "https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git",
+	})
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
 
+	// Expected: bootable/recovery and build/make (Unused removed, darwin filtered as notdefault).
 	if len(m.Projects) != 2 {
 		t.Fatalf("expected 2 projects, got %d: %+v", len(m.Projects), m.Projects)
 	}
@@ -63,15 +92,40 @@ func TestParseFileWithIncludeRemoveAndOverride(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing overridden build/make project")
 	}
-	if bm.RemoteURL != "https://example.com/fork/android_build" {
+	if bm.RemoteURL != "https://github.com/android_build" {
 		t.Fatalf("unexpected remote URL: %s", bm.RemoteURL)
 	}
 	if len(bm.CopyFiles) != 1 || len(bm.LinkFiles) != 1 {
 		t.Fatalf("expected copyfile and linkfile on build/make, got %+v", bm)
 	}
-	if _, ok := byPath["packages/apps/Unused"]; ok {
-		t.Fatalf("expected Unused project to be removed")
+	if _, ok := byPath["prebuilts/darwin"]; ok {
+		t.Fatalf("expected notdefault project to be filtered out")
 	}
+}
+
+func TestParseRealLineageRecoveryManifest(t *testing.T) {
+	realManifest := "/home/rd/Projects/fork/lineage-recovery/manifest/default.xml"
+	if _, err := os.Stat(realManifest); err != nil {
+		t.Skip("real lineage-recovery-manifest not present")
+	}
+	m, err := ParseFileWithOptions(realManifest, ParseOptions{
+		ManifestURL: "https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git",
+	})
+	if err != nil {
+		t.Fatalf("failed parsing real manifest: %v", err)
+	}
+	if len(m.Projects) == 0 {
+		t.Fatalf("expected non-empty project list")
+	}
+	for _, p := range m.Projects {
+		if strings.HasPrefix(p.RemoteURL, "..") {
+			t.Fatalf("unresolved relative remote URL for %s: %s", p.Path, p.RemoteURL)
+		}
+		if hasGroup(p.Groups, "notdefault") {
+			t.Fatalf("notdefault project leaked through: %s (%s)", p.Path, p.Groups)
+		}
+	}
+	t.Logf("Parsed %d effective default-group projects cleanly from lineage-recovery-manifest", len(m.Projects))
 }
 
 func TestParseFileDetectsIncludeCycle(t *testing.T) {

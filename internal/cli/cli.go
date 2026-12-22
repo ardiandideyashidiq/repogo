@@ -119,31 +119,57 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	manifestsDir := filepath.Join(topDir, ".repo", "manifests")
+	manifestsGitDir := filepath.Join(manifestsDir, ".git")
 	manifestsObjDir := filepath.Join(topDir, ".repo", "project-objects", "manifests.git")
+	sharedObjects := filepath.Join(manifestsObjDir, "objects")
+
 	if err := os.MkdirAll(manifestsDir, 0o755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(manifestsObjDir, "objects"), 0o755); err != nil {
+	if err := os.MkdirAll(sharedObjects, 0o755); err != nil {
 		return err
 	}
 
-	if _, err := os.Stat(filepath.Join(manifestsDir, ".git", "HEAD")); err != nil {
+	if _, err := os.Stat(filepath.Join(manifestsGitDir, "HEAD")); err != nil {
 		if _, err := gitexec.RunWithWatchdog(ctx, []string{"init", "--quiet"}, gitexec.Options{
 			Dir:          manifestsDir,
 			StallTimeout: 30 * time.Second,
 		}); err != nil {
 			return err
 		}
-		_, _ = gitexec.RunWithWatchdog(ctx, []string{"remote", "add", "origin", *repoURL}, gitexec.Options{
+	}
+
+	if err := syncer.EnsureAlternates(manifestsGitDir, sharedObjects); err != nil {
+		return err
+	}
+
+	// Add or update origin remote URL on re-init.
+	getRes, getErr := gitexec.RunWithWatchdog(ctx, []string{"remote", "get-url", "origin"}, gitexec.Options{
+		Dir:          manifestsDir,
+		StallTimeout: 10 * time.Second,
+	})
+	if getErr == nil && getRes.ExitCode == 0 {
+		if strings.TrimSpace(getRes.Output) != *repoURL {
+			if _, err := gitexec.RunWithWatchdog(ctx, []string{"remote", "set-url", "origin", *repoURL}, gitexec.Options{
+				Dir:          manifestsDir,
+				StallTimeout: 10 * time.Second,
+			}); err != nil {
+				return fmt.Errorf("update manifest remote URL: %w", err)
+			}
+		}
+	} else {
+		if _, err := gitexec.RunWithWatchdog(ctx, []string{"remote", "add", "origin", *repoURL}, gitexec.Options{
 			Dir:          manifestsDir,
 			StallTimeout: 10 * time.Second,
-		})
+		}); err != nil {
+			return fmt.Errorf("add manifest remote: %w", err)
+		}
 	}
 
 	refspec := "+refs/heads/" + *branch + ":refs/remotes/origin/" + *branch
-	if _, err := resumable.Fetch(ctx, resumable.Config{
+	st, err := resumable.Fetch(ctx, resumable.Config{
 		ProjectName:  "manifests",
-		GitDir:       filepath.Join(manifestsDir, ".git"),
+		GitDir:       manifestsGitDir,
 		ObjDir:       manifestsObjDir,
 		RemoteName:   "origin",
 		RefSpecs:     []string{refspec},
@@ -151,16 +177,21 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		UseFilter:    false,
 		StallTimeout: *stall,
 		LogWriter:    stderr,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("fetch manifest: %w", err)
 	}
 
+	checkoutTarget := "FETCH_HEAD"
+	if st != nil && st.TargetOID != "" {
+		checkoutTarget = st.TargetOID
+	}
 	coEnv := append(os.Environ(),
-		"GIT_DIR="+filepath.Join(manifestsDir, ".git"),
+		"GIT_DIR="+manifestsGitDir,
 		"GIT_WORK_TREE="+manifestsDir,
-		"GIT_OBJECT_DIRECTORY="+filepath.Join(manifestsObjDir, "objects"),
+		"GIT_OBJECT_DIRECTORY="+sharedObjects,
 	)
-	if _, err := gitexec.RunWithWatchdog(ctx, []string{"checkout", "--quiet", "--force", "FETCH_HEAD"}, gitexec.Options{
+	if _, err := gitexec.RunWithWatchdog(ctx, []string{"checkout", "--quiet", "--force", checkoutTarget}, gitexec.Options{
 		Dir:          manifestsDir,
 		Env:          coEnv,
 		StallTimeout: 30 * time.Second,
@@ -197,6 +228,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
 	wantBlobless := fsFlags.Bool("blobless", false, "skip Phase 3 blob fetch (keep partial blobless clone)")
+	includeNotDefault := fsFlags.Bool("all-groups", false, "include projects with groups=notdefault")
 	quiet := fsFlags.Bool("q", false, "quiet output")
 	verbose := fsFlags.Bool("v", false, "verbose output")
 
@@ -210,6 +242,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 
 	manifestName := "default.xml"
+	manifestURL := ""
 	metaDepth := 0
 	if data, err := os.ReadFile(filepath.Join(topDir, ".repo", "repogo.json")); err == nil {
 		var meta initMeta
@@ -217,6 +250,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			if meta.ManifestName != "" {
 				manifestName = meta.ManifestName
 			}
+			manifestURL = meta.URL
 			metaDepth = meta.Depth
 		}
 	}
@@ -227,7 +261,10 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 
 	manifestPath := filepath.Join(topDir, ".repo", "manifests", manifestName)
-	m, err := manifest.ParseFile(manifestPath)
+	m, err := manifest.ParseFileWithOptions(manifestPath, manifest.ParseOptions{
+		ManifestURL:       manifestURL,
+		IncludeNotDefault: *includeNotDefault,
+	})
 	if err != nil {
 		return err
 	}
@@ -247,6 +284,14 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if summary != nil {
 		_, _ = fmt.Fprintf(stdout, "synced %d/%d projects (failed: %d, drops survived: %d)\n",
 			summary.Succeeded, summary.Total, summary.Failed, summary.DropsSurvived)
+		if summary.Failed > 0 {
+			_, _ = fmt.Fprintln(stderr, "Failed projects:")
+			for _, r := range summary.Results {
+				if r.Err != nil {
+					_, _ = fmt.Fprintf(stderr, "  - %s: %v\n", r.Project.Path, r.Err)
+				}
+			}
+		}
 	}
 	return err
 }
@@ -262,15 +307,10 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	objRoot := filepath.Join(topDir, ".repo", "project-objects")
-	if _, err := os.Stat(objRoot); err != nil {
-		_, _ = fmt.Fprintln(stdout, "no in-progress resumable fetches")
-		return nil
-	}
 
 	count := 0
-	err = filepath.WalkDir(objRoot, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || d.Name() != resumable.StateFilename {
+	walkErr := filepath.WalkDir(topDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != resumable.StateFilename {
 			return nil
 		}
 		data, err := os.ReadFile(path)
@@ -281,14 +321,17 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 		if err := json.Unmarshal(data, &st); err != nil {
 			return nil
 		}
-		rel, _ := filepath.Rel(objRoot, filepath.Dir(path))
+		rel, _ := filepath.Rel(topDir, filepath.Dir(filepath.Dir(path)))
+		if filepath.Base(filepath.Dir(path)) != ".git" {
+			rel, _ = filepath.Rel(topDir, filepath.Dir(path))
+		}
 		_, _ = fmt.Fprintf(stdout, "%s\tphase=%s\tdepth=%d\tstep=%d\tdrops=%d\n",
 			rel, st.Phase, st.CurrentDepth, st.HistoryStep, st.DropsSurvived)
 		count++
 		return nil
 	})
-	if err != nil {
-		return err
+	if walkErr != nil {
+		return walkErr
 	}
 	if count == 0 {
 		_, _ = fmt.Fprintln(stdout, "no in-progress resumable fetches")

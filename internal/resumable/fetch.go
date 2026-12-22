@@ -30,6 +30,9 @@ const (
 // Runner abstracts git command execution for testing.
 type Runner func(ctx context.Context, args []string, opts gitexec.Options) (gitexec.Result, error)
 
+// StreamRunner abstracts line-streaming git commands for testing.
+type StreamRunner func(ctx context.Context, args []string, opts gitexec.Options, onLine func(string)) (gitexec.Result, error)
+
 // Config configures a single project's resumable fetch.
 type Config struct {
 	ProjectName  string
@@ -49,9 +52,12 @@ type Config struct {
 	Verbose      bool
 	LogWriter    io.Writer
 	Runner       Runner
+	StreamRunner StreamRunner
 }
 
 // Fetch executes the 4-phase sabr-inspired resumable fetch for one project.
+// The returned State includes TargetOID captured before Phase 3 so callers
+// never rely on FETCH_HEAD after blob-only fetches.
 func Fetch(ctx context.Context, cfg Config) (*State, error) {
 	if ctx == nil {
 		ctx = context.TODO()
@@ -66,13 +72,33 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 	if execFn == nil {
 		execFn = gitexec.RunWithWatchdog
 	}
+	streamFn := cfg.StreamRunner
+	if streamFn == nil {
+		streamFn = gitexec.RunStream
+	}
 
-	statePath := filepath.Join(cfg.ObjDir, StateFilename)
+	// Store resumable state inside the project's own .git directory so
+	// multiple checkouts sharing a remote project name never race.
+	statePath := filepath.Join(cfg.GitDir, StateFilename)
 	env := buildGitEnv(cfg.GitDir, filepath.Join(cfg.ObjDir, "objects"))
 
 	st := LoadState(statePath, cfg.RemoteName, cfg.Depth, cfg.UseFilter)
+	// Handle depth target changes cleanly so Phase stays consistent.
 	if cfg.Depth != st.DepthTarget {
+		oldTarget := st.DepthTarget
 		st.DepthTarget = cfg.Depth
+		if st.Phase == PhaseBlobs || st.Phase == PhaseDone {
+			if cfg.Depth == 0 || (oldTarget > 0 && cfg.Depth > oldTarget) {
+				st.Phase = PhaseHistory
+			}
+		} else if st.Phase == PhaseHistory && cfg.Depth > 0 && st.CurrentDepth >= cfg.Depth {
+			if cfg.WantBlobless || !st.UseFilter {
+				st.Phase = PhaseDone
+			} else {
+				st.Phase = PhaseBlobs
+			}
+		}
+		_ = st.Save(statePath)
 	}
 	if !cfg.UseFilter {
 		st.UseFilter = false
@@ -82,6 +108,11 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		if !cfg.Quiet {
 			_, _ = fmt.Fprintf(cfg.LogWriter, "[%s] "+format+"\n", append([]any{cfg.ProjectName}, args...)...)
 		}
+	}
+
+	// Configure partial-clone promisor settings when using --filter=blob:none.
+	if st.UseFilter && cfg.Runner == nil {
+		configurePromisor(ctx, execFn, env, cfg.RemoteName, true)
 	}
 
 	buildFetchArgs := func(useFilter bool, stepDepth int) []string {
@@ -117,7 +148,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			res, _ := execFn(ctx, buildArgs(), gitexec.Options{
+			res, runErr := execFn(ctx, buildArgs(), gitexec.Options{
 				Env:          env,
 				StdinData:    stdinData,
 				StallTimeout: cfg.StallTimeout,
@@ -135,13 +166,20 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				kind = KindTransient
 				reason = fmt.Sprintf("stalled after %s", cfg.StallTimeout.Round(time.Second))
 			} else {
-				kind = Classify(res.Output, res.ExitCode)
-				reason = lastLine(res.Output, res.ExitCode)
+				outMsg := res.Output
+				if outMsg == "" && runErr != nil {
+					outMsg = runErr.Error()
+				}
+				kind = Classify(outMsg, res.ExitCode)
+				reason = lastLine(outMsg, res.ExitCode)
 			}
 
 			if kind == KindNoFilter && allowNoFilter && st.UseFilter {
 				logf("remote does not support --filter=blob:none; falling back to full history steps")
 				st.UseFilter = false
+				if cfg.Runner == nil {
+					configurePromisor(ctx, execFn, env, cfg.RemoteName, false)
+				}
 				_ = st.Save(statePath)
 				continue
 			}
@@ -149,6 +187,10 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				logf("fatal error during %s: %s", label, reason)
 				return fmt.Errorf("%s: %s", label, reason)
 			}
+
+			// Remove stale lock files left by killed/stalled git processes so
+			// the retry does not loop forever on "cannot lock ref".
+			cleanupStaleLocks(cfg.GitDir)
 
 			attempts++
 			st.DropsSurvived++
@@ -186,6 +228,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		if st.CurrentDepth < 1 {
 			st.CurrentDepth = 1
 		}
+		captureTargetOID(ctx, execFn, env, st)
 		if st.DepthTarget == 1 {
 			if cfg.WantBlobless || !st.UseFilter {
 				st.Phase = PhaseDone
@@ -221,6 +264,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 
 			st.CurrentDepth = nextDepth
 			st.HistoryStep = min(MaxHistoryStep, st.HistoryStep*2)
+			captureTargetOID(ctx, execFn, env, st)
 			_ = st.Save(statePath)
 
 			if st.DepthTarget > 0 && st.CurrentDepth >= st.DepthTarget {
@@ -242,6 +286,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				if err != nil {
 					return st, err
 				}
+				captureTargetOID(ctx, execFn, env, st)
 				break
 			}
 		}
@@ -253,13 +298,23 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		_ = st.Save(statePath)
 	}
 
-	// Phase 3: Fetch missing blobs in adaptive batches via `git fetch --stdin`.
+	// Phase 3: Fetch missing blobs in adaptive batches via streaming rev-list +
+	// `git fetch --stdin`. Uses st.TargetOID when available so FETCH_HEAD
+	// overwrites cannot affect checkout.
 	if st.Phase == PhaseBlobs {
-		refs := localRefsFromSpecs(cfg.RefSpecs)
-		if len(refs) == 0 {
-			refs = []string{"FETCH_HEAD"}
+		refs := []string{}
+		if st.TargetOID != "" {
+			refs = append(refs, st.TargetOID)
+		} else {
+			refs = localRefsFromSpecs(cfg.RefSpecs)
+			if len(refs) == 0 {
+				refs = []string{"FETCH_HEAD"}
+			}
 		}
-		missing := listMissingBlobs(ctx, execFn, env, refs)
+		missing, err := listMissingBlobs(ctx, streamFn, env, refs, cfg.StallTimeout)
+		if err != nil {
+			return st, fmt.Errorf("list missing blobs: %w", err)
+		}
 		if len(missing) > 0 {
 			logf("phase 3/3: %d missing blobs (batch=%d)", len(missing), st.BlobBatch)
 			total := len(missing)
@@ -300,6 +355,42 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		logf("complete (survived %d drops)", st.DropsSurvived)
 	}
 	return st, nil
+}
+
+func configurePromisor(ctx context.Context, execFn Runner, env []string, remoteName string, enable bool) {
+	if enable {
+		_, _ = execFn(ctx, []string{"config", "extensions.partialclone", remoteName}, gitexec.Options{Env: env, StallTimeout: 10 * time.Second})
+		_, _ = execFn(ctx, []string{"config", "remote." + remoteName + ".promisor", "true"}, gitexec.Options{Env: env, StallTimeout: 10 * time.Second})
+		_, _ = execFn(ctx, []string{"config", "remote." + remoteName + ".partialclonefilter", "blob:none"}, gitexec.Options{Env: env, StallTimeout: 10 * time.Second})
+		return
+	}
+	_, _ = execFn(ctx, []string{"config", "--unset", "remote." + remoteName + ".promisor"}, gitexec.Options{Env: env, StallTimeout: 10 * time.Second})
+	_, _ = execFn(ctx, []string{"config", "--unset", "remote." + remoteName + ".partialclonefilter"}, gitexec.Options{Env: env, StallTimeout: 10 * time.Second})
+}
+
+func captureTargetOID(ctx context.Context, execFn Runner, env []string, st *State) {
+	res, err := execFn(ctx, []string{"rev-parse", "--verify", "FETCH_HEAD"}, gitexec.Options{
+		Env:          env,
+		StallTimeout: 10 * time.Second,
+	})
+	if err == nil && res.ExitCode == 0 {
+		oid := strings.TrimSpace(res.Output)
+		if len(oid) == 40 || len(oid) == 64 {
+			st.TargetOID = oid
+		}
+	}
+}
+
+func cleanupStaleLocks(gitDir string) {
+	candidates := []string{
+		filepath.Join(gitDir, "FETCH_HEAD.lock"),
+		filepath.Join(gitDir, "index.lock"),
+		filepath.Join(gitDir, "shallow.lock"),
+		filepath.Join(gitDir, "HEAD.lock"),
+	}
+	for _, p := range candidates {
+		_ = os.Remove(p)
+	}
 }
 
 func buildGitEnv(gitDir, objectsDir string) []string {
@@ -347,32 +438,42 @@ func isRepoShallow(ctx context.Context, execFn Runner, gitDir string, env []stri
 	return res.ExitCode == 0 && strings.TrimSpace(res.Output) == "true"
 }
 
-func listMissingBlobs(ctx context.Context, execFn Runner, env []string, refs []string) []string {
+func listMissingBlobs(
+	ctx context.Context,
+	streamFn StreamRunner,
+	env []string,
+	refs []string,
+	timeout time.Duration,
+) ([]string, error) {
 	args := append([]string{"rev-list", "--objects", "--missing=print", "--no-object-names"}, refs...)
-	res, _ := execFn(ctx, args, gitexec.Options{
-		Env:          env,
-		StallTimeout: 60 * time.Second,
-	})
-	if res.ExitCode != 0 {
-		return nil
-	}
 	seen := make(map[string]struct{})
 	var missing []string
-	for _, line := range strings.Split(res.Output, "\n") {
+
+	res, err := streamFn(ctx, args, gitexec.Options{
+		Env:          env,
+		StallTimeout: max(timeout, 60*time.Second),
+	}, func(line string) {
 		if !strings.HasPrefix(line, "?") {
-			continue
+			return
 		}
 		fields := strings.Fields(strings.TrimPrefix(line, "?"))
 		if len(fields) == 0 {
-			continue
+			return
 		}
 		oid := fields[0]
 		if _, ok := seen[oid]; !ok {
 			seen[oid] = struct{}{}
 			missing = append(missing, oid)
 		}
+	})
+	if err != nil || res.ExitCode != 0 {
+		msg := res.Output
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("git rev-list failed (exit %d): %s", res.ExitCode, msg)
 	}
-	return missing
+	return missing, nil
 }
 
 func localRefsFromSpecs(specs []string) []string {

@@ -1,0 +1,73 @@
+# repogo
+
+Standalone, zero-dependency **Go** CLI for resumable Android/LineageOS `repo` syncing on slow or unstable connections. Inspired by [mrzroot/sabr](https://github.com/mrzroot/sabr).
+
+## Why?
+
+Standard `repo sync` runs monolithic `git fetch` commands per project — when a connection drops or stalls at 95%, progress is discarded and the fetch restarts from 0%.
+
+`repogo` splits every project fetch into 4 resumable phases with a progress-reset stall watchdog:
+
+1. **`init`** — fetches a single shallow, blobless commit (`--depth=1 --filter=blob:none`).
+2. **`history`** — fetches history in adaptive absolute depth steps (`64 → 128 → ... → 16384` on success, `÷2 → 1` on drop/stall).
+3. **`blobs`** — lists missing blob OIDs and fetches them in adaptive batches via `git fetch --stdin` (`128 → 2048` on success, `÷2 → 1` on drop/stall).
+4. **`done`** — cleans up `<objdir>/repo-resumable.json` and checks out with `GIT_NO_LAZY_FETCH=1`.
+
+If a remote does not support `--filter=blob:none`, it automatically falls back to adaptive resumable history steps without filtering. Fatal errors (404, auth failure) fail fast.
+
+## Install
+
+Download a prebuilt static binary from [Releases](https://github.com/ardiandideyashidiq/repogo/releases), or build from source (requires Go 1.27+):
+
+```bash
+git clone https://github.com/ardiandideyashidiq/repogo.git
+cd repogo
+make build       # static stripped binary -> bin/repogo (~3.1 MB)
+make compress    # optional UPX LZMA compression (~1.1 MB)
+```
+
+## Usage
+
+```bash
+# 1. Initialize a workspace (e.g. minimal LineageOS recovery manifest)
+repogo init -u https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git -b lineage-23.2 -depth 1
+
+# 2. Sync all projects concurrently with resumable fetches
+repogo sync -j 4 -stall-timeout 30s
+
+# 3. Inspect in-progress resumable state after Ctrl+C / drop
+repogo status
+
+# 4. Print version info
+repogo version
+```
+
+### Flags
+
+| Command | Flag | Default | Description |
+|---|---|---|---|
+| `init` | `-u` | *(required)* | Manifest repository URL |
+| `init` | `-b` | `lineage-23.2` | Manifest branch |
+| `init` | `-m` | `default.xml` | Manifest XML filename |
+| `init` | `-depth` | `0` | Default shallow depth (`0` = full history) |
+| `init` / `sync` | `-stall-timeout` | `45s` | Inactivity timeout before terminating a stalled `git` process |
+| `sync` | `-j` | `min(GOMAXPROCS, 4)` | Concurrent project workers |
+| `sync` | `-depth` | `0` | Override shallow depth |
+| `sync` | `-retries` | `0` | Max transient retries per step (`0` = unlimited) |
+| `sync` | `-no-filter` | `false` | Disable `--filter=blob:none` |
+| `sync` | `-blobless` | `false` | Skip Phase 3 blob fetch |
+| `sync` | `-q` / `-v` | `false` | Quiet / verbose output |
+
+## Development
+
+```bash
+make vet     # go vet ./...
+make test    # go test -race -v ./...
+make fmt     # gofmt -s -w .
+```
+
+Releases trigger automatically via GitHub Actions on `v*` tag pushes (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` + `SHA256SUMS.txt`).
+
+## License
+
+Apache-2.0

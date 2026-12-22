@@ -3,6 +3,7 @@ package resumable
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ func TestClassify(t *testing.T) {
 		want ErrorKind
 	}{
 		{"fatal: repository not found", 128, KindFatal},
+		{"fatal: repository 'https://github.com/a/b' not found", 128, KindFatal},
 		{"fatal: could not read Username", 128, KindFatal},
 		{"Permission denied (publickey).", 128, KindFatal},
 		{"killed", -9, KindFatal},
@@ -26,6 +28,10 @@ func TestClassify(t *testing.T) {
 		{"error: filter is not supported", 128, KindNoFilter},
 		{"fatal: early EOF\nfatal: index-pack failed", 128, KindTransient},
 		{"HTTP 429 Too Many Requests", 128, KindTransient},
+		// Previously misclassified as fatal:
+		{"fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com", 128, KindTransient},
+		{"fatal: repository 'https://github.com/a/not-found-demo/' unable to access: Recv failure", 128, KindTransient},
+		{"error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502", 128, KindTransient},
 	}
 	for _, tc := range cases {
 		if got := Classify(tc.out, tc.code); got != tc.want {
@@ -44,12 +50,13 @@ func TestStateSaveLoadClear(t *testing.T) {
 		HistoryStep:   32,
 		BlobBatch:     64,
 		DropsSurvived: 2,
+		TargetOID:     strings.Repeat("a", 40),
 	}
 	if err := st.Save(path); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
 	loaded := LoadState(path, "origin", 0, true)
-	if loaded.Phase != PhaseHistory || loaded.CurrentDepth != 64 || loaded.DropsSurvived != 2 {
+	if loaded.Phase != PhaseHistory || loaded.CurrentDepth != 64 || loaded.DropsSurvived != 2 || loaded.TargetOID != st.TargetOID {
 		t.Fatalf("unexpected loaded state: %+v", loaded)
 	}
 	other := LoadState(path, "upstream", 1, true)
@@ -62,21 +69,48 @@ func TestStateSaveLoadClear(t *testing.T) {
 	}
 }
 
-func TestFetchRetriesAndFallsBackWithoutFilter(t *testing.T) {
+func TestListMissingBlobsStreamsPast64KBAndFailsOnError(t *testing.T) {
+	const total = 2500 // 2500 * 42 bytes = ~105 KB (> 64 KB tailBuffer)
+	streamOK := func(ctx context.Context, args []string, opts gitexec.Options, onLine func(string)) (gitexec.Result, error) {
+		for i := range total {
+			onLine(fmt.Sprintf("?%040x", i))
+		}
+		return gitexec.Result{ExitCode: 0}, nil
+	}
+
+	got, err := listMissingBlobs(context.Background(), streamOK, nil, []string{"HEAD"}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != total {
+		t.Fatalf("expected %d streamed OIDs, got %d (truncated!)", total, len(got))
+	}
+
+	streamFail := func(ctx context.Context, args []string, opts gitexec.Options, onLine func(string)) (gitexec.Result, error) {
+		return gitexec.Result{ExitCode: 128, Output: "fatal: bad object"}, nil
+	}
+	if _, err := listMissingBlobs(context.Background(), streamFail, nil, []string{"HEAD"}, 5*time.Second); err == nil {
+		t.Fatalf("expected error on non-zero rev-list exit, got nil")
+	}
+}
+
+func TestFetchRetriesFallsBackAndPreservesTargetOID(t *testing.T) {
 	dir := t.TempDir()
 	gitDir := filepath.Join(dir, ".git")
 	objDir := filepath.Join(dir, "obj")
 	_ = os.MkdirAll(gitDir, 0o755)
 	_ = os.MkdirAll(filepath.Join(objDir, "objects"), 0o755)
 
+	wantOID := strings.Repeat("b", 40)
 	var calls [][]string
 	runner := func(ctx context.Context, args []string, opts gitexec.Options) (gitexec.Result, error) {
 		calls = append(calls, append([]string(nil), args...))
-		// First call: remote rejects --filter=blob:none.
+		if len(args) >= 2 && args[0] == "rev-parse" {
+			return gitexec.Result{ExitCode: 0, Output: wantOID}, nil
+		}
 		if len(calls) == 1 {
 			return gitexec.Result{ExitCode: 128, Output: "error: filter is not supported"}, nil
 		}
-		// Second call: simulate transient early EOF.
 		if len(calls) == 2 {
 			return gitexec.Result{ExitCode: 128, Output: "fatal: early EOF"}, nil
 		}
@@ -108,7 +142,14 @@ func TestFetchRetriesAndFallsBackWithoutFilter(t *testing.T) {
 	if st.UseFilter {
 		t.Fatalf("expected UseFilter fallback to false")
 	}
+	if st.TargetOID != wantOID {
+		t.Fatalf("TargetOID = %q, want %q", st.TargetOID, wantOID)
+	}
 	if !strings.Contains(logBuf.String(), "falling back") {
 		t.Fatalf("expected fallback log message, got %s", logBuf.String())
+	}
+	// State file must live in gitDir, never in shared objDir.
+	if _, err := os.Stat(filepath.Join(objDir, StateFilename)); !os.IsNotExist(err) {
+		t.Fatalf("state file must not be written to shared objDir")
 	}
 }
