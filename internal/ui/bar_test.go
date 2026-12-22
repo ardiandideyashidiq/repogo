@@ -1,0 +1,59 @@
+package ui
+
+import (
+	"bytes"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestBarDisabledForNonTTY(t *testing.T) {
+	var buf bytes.Buffer
+	b := NewBar(&buf, 10, true)
+	if b.Enabled() {
+		t.Fatalf("expected Bar to be disabled for non-TTY bytes.Buffer")
+	}
+	b.Start()
+	_, _ = b.Write([]byte("plain log line\n"))
+	b.Update(5, 2, 0, 1)
+	b.Close()
+
+	if strings.Contains(buf.String(), "\x1b[") {
+		t.Fatalf("expected zero ANSI escapes for non-TTY, got %q", buf.String())
+	}
+	if buf.String() != "plain log line\n" {
+		t.Fatalf("unexpected output: %q", buf.String())
+	}
+}
+
+func TestFormatBar(t *testing.T) {
+	line := FormatBar(50, 100, 4, 1, 3, 80)
+	if !strings.Contains(line, "[50/100]") || !strings.Contains(line, "50%") {
+		t.Fatalf("unexpected bar format: %q", line)
+	}
+	if !strings.Contains(line, "active: 4") || !strings.Contains(line, "fail: 1") || !strings.Contains(line, "drops: 3") {
+		t.Fatalf("missing counters in bar: %q", line)
+	}
+
+	narrow := FormatBar(1, 2, 1, 0, 0, 30)
+	if len([]rune(narrow)) > 30 {
+		t.Fatalf("expected bar truncated to 30 cols, got %d: %q", len([]rune(narrow)), narrow)
+	}
+}
+
+func TestBarConcurrentWritesSafe(t *testing.T) {
+	var buf bytes.Buffer
+	b := NewBar(&buf, 20, true)
+	b.Start()
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			_, _ = b.Write([]byte("line\n"))
+			b.Update(n+1, 2, 0, 0)
+		}(i)
+	}
+	wg.Wait()
+	b.Close()
+}

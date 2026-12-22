@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ardiandideyashidiq/repogo/internal/gitexec"
 	"github.com/ardiandideyashidiq/repogo/internal/manifest"
 	"github.com/ardiandideyashidiq/repogo/internal/resumable"
+	"github.com/ardiandideyashidiq/repogo/internal/ui"
 )
 
 // Options configures a workspace sync operation.
@@ -28,6 +30,7 @@ type Options struct {
 	MaxRetries   int
 	Quiet        bool
 	Verbose      bool
+	NoProgress   bool
 	LogWriter    io.Writer
 }
 
@@ -69,33 +72,61 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 
 	sem := make(chan struct{}, opts.Jobs)
 	var wg sync.WaitGroup
-	var logMu sync.Mutex
+	var doneCount, activeCount, failedCount, dropsCount atomic.Int64
 
-	lockedWriter := &syncWriter{mu: &logMu, w: opts.LogWriter}
+	bar := ui.NewBar(opts.LogWriter, len(m.Projects), !opts.Quiet && !opts.NoProgress)
+	bar.Start()
+	defer bar.Close()
+
+	updateBar := func() {
+		bar.Update(
+			int(doneCount.Load()),
+			int(activeCount.Load()),
+			int(failedCount.Load()),
+			int(dropsCount.Load()),
+		)
+	}
 
 	for i, proj := range m.Projects {
 		if ctx.Err() != nil {
 			summary.Results[i] = ProjectResult{Project: proj, Err: ctx.Err()}
+			doneCount.Add(1)
+			failedCount.Add(1)
+			updateBar()
 			continue
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			summary.Results[i] = ProjectResult{Project: proj, Err: ctx.Err()}
+			doneCount.Add(1)
+			failedCount.Add(1)
+			updateBar()
 			continue
 		}
 
 		wg.Add(1)
+		activeCount.Add(1)
+		updateBar()
 		go func(idx int, p manifest.Project) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			drops, err := syncOne(ctx, opts.TopDir, p, opts, lockedWriter)
+			drops, err := syncOne(ctx, opts.TopDir, p, opts, bar)
 			summary.Results[idx] = ProjectResult{
 				Project:       p,
 				DropsSurvived: drops,
 				Err:           err,
 			}
+			activeCount.Add(-1)
+			doneCount.Add(1)
+			if err != nil {
+				failedCount.Add(1)
+			}
+			if drops > 0 {
+				dropsCount.Add(int64(drops))
+			}
+			updateBar()
 		}(i, proj)
 	}
 
@@ -114,17 +145,6 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 		return summary, fmt.Errorf("%d of %d projects failed to sync", summary.Failed, summary.Total)
 	}
 	return summary, nil
-}
-
-type syncWriter struct {
-	mu *sync.Mutex
-	w  io.Writer
-}
-
-func (s *syncWriter) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.w.Write(p)
 }
 
 func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Options, logW io.Writer) (int, error) {

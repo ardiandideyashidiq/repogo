@@ -237,6 +237,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
 	wantBlobless := fsFlags.Bool("blobless", false, "skip Phase 3 blob fetch (keep partial blobless clone)")
 	includeNotDefault := fsFlags.Bool("all-groups", false, "include projects with groups=notdefault")
+	noProgress := fsFlags.Bool("no-progress", false, "disable sticky ANSI bottom progress bar")
 	quiet := fsFlags.Bool("q", false, "quiet output")
 	verbose := fsFlags.Bool("v", false, "verbose output")
 
@@ -307,6 +308,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		MaxRetries:   *retries,
 		Quiet:        *quiet,
 		Verbose:      *verbose,
+		NoProgress:   *noProgress,
 		LogWriter:    stderr,
 	})
 	if summary != nil {
