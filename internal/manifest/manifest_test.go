@@ -139,3 +139,61 @@ func TestParseFileDetectsIncludeCycle(t *testing.T) {
 		t.Fatalf("expected cycle error, got nil")
 	}
 }
+
+func TestParseFileLoadsLocalManifestsInSortedOrder(t *testing.T) {
+	dir := t.TempDir()
+	localDir := filepath.Join(dir, "local_manifests")
+	_ = os.MkdirAll(localDir, 0o755)
+
+	base := `<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="github" fetch=".." revision="lineage-23.2" />
+  <default remote="github" revision="lineage-23.2" />
+  <project path="bootable/recovery" name="LineageOS/android_bootable_recovery" />
+  <project path="device/old/foo" name="LineageOS/android_device_old_foo" />
+</manifest>`
+
+	local1 := `<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remove-project name="LineageOS/android_device_old_foo" />
+  <project path="device/xiaomi/demo" name="myorg/android_device_xiaomi_demo" revision="main" />
+</manifest>`
+
+	local2 := `<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="custom" fetch="https://example.com/git" />
+  <project path="kernel/xiaomi/demo" name="myorg/kernel_xiaomi_demo" remote="custom" revision="main" />
+</manifest>`
+
+	_ = os.WriteFile(filepath.Join(dir, "default.xml"), []byte(base), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, "01-device.xml"), []byte(local1), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, "02-kernel.xml"), []byte(local2), 0o644)
+	// Non-.xml file must be ignored.
+	_ = os.WriteFile(filepath.Join(localDir, "README.txt"), []byte("ignored"), 0o644)
+
+	m, err := ParseFileWithOptions(filepath.Join(dir, "default.xml"), ParseOptions{
+		ManifestURL:       "https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git",
+		LocalManifestsDir: localDir,
+	})
+	if err != nil {
+		t.Fatalf("ParseFileWithOptions failed: %v", err)
+	}
+	if len(m.Projects) != 3 {
+		t.Fatalf("expected 3 projects, got %d: %+v", len(m.Projects), m.Projects)
+	}
+	byPath := make(map[string]Project)
+	for _, p := range m.Projects {
+		byPath[p.Path] = p
+	}
+	if _, ok := byPath["device/old/foo"]; ok {
+		t.Fatalf("expected device/old/foo removed by 01-device.xml")
+	}
+	dev, ok := byPath["device/xiaomi/demo"]
+	if !ok || !hasGroup(dev.Groups, "local:01-device") {
+		t.Fatalf("expected device/xiaomi/demo with group local:01-device, got %+v", dev)
+	}
+	kern, ok := byPath["kernel/xiaomi/demo"]
+	if !ok || kern.RemoteURL != "https://example.com/git/myorg/kernel_xiaomi_demo" || !hasGroup(kern.Groups, "local:02-kernel") {
+		t.Fatalf("unexpected kernel project: %+v", kern)
+	}
+}

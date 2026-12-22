@@ -286,9 +286,11 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 
 	manifestPath := filepath.Join(topDir, ".repo", "manifests", manifestName)
+	localManifestsDir := filepath.Join(topDir, ".repo", "local_manifests")
 	m, err := manifest.ParseFileWithOptions(manifestPath, manifest.ParseOptions{
 		ManifestURL:       manifestURL,
 		IncludeNotDefault: *includeNotDefault,
+		LocalManifestsDir: localManifestsDir,
 	})
 	if err != nil {
 		return err

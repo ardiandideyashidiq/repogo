@@ -68,6 +68,10 @@ type ParseOptions struct {
 	ManifestURL string
 	// IncludeNotDefault includes projects tagged with groups="notdefault".
 	IncludeNotDefault bool
+	// LocalManifestsDir points to .repo/local_manifests. If set and present,
+	// all *.xml files in it are loaded in sorted order after the main manifest
+	// (matching git-repo's local_manifests behavior).
+	LocalManifestsDir string
 }
 
 type xmlProj struct {
@@ -111,8 +115,8 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 	var rawProjects []xmlProj
 	visited := make(map[string]bool)
 
-	var walk func(file string) error
-	walk = func(file string) error {
+	var walk func(file, extraGroup string) error
+	walk = func(file, extraGroup string) error {
 		clean, err := filepath.Abs(file)
 		if err != nil {
 			return err
@@ -172,6 +176,13 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 				if err := dec.DecodeElement(&p, &se); err != nil {
 					return err
 				}
+				if extraGroup != "" {
+					if p.Groups == "" {
+						p.Groups = extraGroup
+					} else if !hasGroup(p.Groups, extraGroup) {
+						p.Groups += "," + extraGroup
+					}
+				}
 				rawProjects = append(rawProjects, p)
 			case "remove-project":
 				var r xmlRemove
@@ -188,7 +199,7 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 				}
 				if inc.Name != "" {
 					incPath := filepath.Join(currentDir, inc.Name)
-					if err := walk(incPath); err != nil {
+					if err := walk(incPath, extraGroup); err != nil {
 						return err
 					}
 				}
@@ -197,8 +208,26 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 		return nil
 	}
 
-	if err := walk(absPath); err != nil {
+	if err := walk(absPath, ""); err != nil {
 		return nil, err
+	}
+
+	// Load .repo/local_manifests/*.xml in sorted order after the main manifest,
+	// matching git-repo's behavior.
+	if opts.LocalManifestsDir != "" {
+		entries, err := os.ReadDir(opts.LocalManifestsDir)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".xml") {
+					continue
+				}
+				localPath := filepath.Join(opts.LocalManifestsDir, entry.Name())
+				localGroup := "local:" + strings.TrimSuffix(entry.Name(), ".xml")
+				if err := walk(localPath, localGroup); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 
 	for _, rp := range rawProjects {
