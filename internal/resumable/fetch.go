@@ -353,10 +353,21 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				err := runRetry(
 					fmt.Sprintf("blob batch %d-%d/%d", idx+1, idx+batchSize, total),
 					func() []string {
-						return []string{
-							"fetch", "--progress", "--no-tags", "--no-auto-gc",
-							"--recurse-submodules=no", "--stdin", cfg.RemoteName,
+						// Use noop negotiation (same as mrzroot/sabr): without it git
+						// advertises commits already fetched in Phase 1/2 and the
+						// server omits blobs reachable from them, causing "Total 0" /
+						// "did not send all necessary objects".
+						args := []string{
+							"-c", "fetch.negotiationAlgorithm=noop",
+							"-c", "gc.auto=0",
+							"-c", "maintenance.auto=false",
+							"fetch", "--progress", "--no-write-fetch-head",
+							"--no-tags", "--recurse-submodules=no",
 						}
+						if st.UseFilter {
+							args = append(args, "--filter=blob:none")
+						}
+						return append(args, "--stdin", cfg.RemoteName)
 					},
 					payload,
 					func() {
