@@ -128,10 +128,17 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 }
 
 func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Options, logW io.Writer) (int, error) {
+	start := time.Now()
 	worktree := filepath.Join(topDir, filepath.FromSlash(p.Path))
 	gitDir := filepath.Join(worktree, ".git")
 	objDir := filepath.Join(topDir, ".repo", "project-objects", filepath.FromSlash(p.Name)+".git")
 	sharedObjects := filepath.Join(objDir, "objects")
+
+	vlogf := func(format string, args ...any) {
+		if opts.Verbose && !opts.Quiet {
+			_, _ = fmt.Fprintf(logW, "[%s] [v] "+format+"\n", append([]any{p.Path}, args...)...)
+		}
+	}
 
 	if err := os.MkdirAll(worktree, 0o755); err != nil {
 		return 0, fmt.Errorf("mkdir worktree %s: %w", worktree, err)
@@ -154,6 +161,7 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	if err := ensureAlternates(gitDir, sharedObjects); err != nil {
 		return 0, err
 	}
+	vlogf("alternates -> %s", sharedObjects)
 
 	if err := ensureRemote(ctx, worktree, p.RemoteName, p.RemoteURL); err != nil {
 		return 0, err
@@ -175,6 +183,8 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	if isLocalRemote(p.RemoteURL) {
 		useFilter = false
 	}
+	vlogf("sync start: remote=%s url=%s rev=%s depth=%d unshallow=%t filter=%t refspecs=%v",
+		p.RemoteName, p.RemoteURL, p.Revision, depth, opts.Unshallow, useFilter, refspecs)
 
 	st, err := resumable.Fetch(ctx, resumable.Config{
 		ProjectName:  p.Path,
@@ -206,6 +216,7 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 
 	// Checkout exact target OID with lazy fetch disabled so nothing silently
 	// triggers a one-shot download.
+	vlogf("checkout --force %s (GIT_NO_LAZY_FETCH=1)", checkoutTarget)
 	checkoutEnv := append(os.Environ(),
 		"GIT_DIR="+gitDir,
 		"GIT_WORK_TREE="+worktree,
@@ -224,6 +235,7 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	if err := applyLinksAndCopies(topDir, worktree, p); err != nil {
 		return drops, err
 	}
+	vlogf("sync done in %s (drops=%d)", time.Since(start).Round(time.Millisecond), drops)
 
 	return drops, nil
 }

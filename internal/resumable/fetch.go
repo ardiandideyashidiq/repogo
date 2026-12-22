@@ -109,9 +109,24 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 			_, _ = fmt.Fprintf(cfg.LogWriter, "[%s] "+format+"\n", append([]any{cfg.ProjectName}, args...)...)
 		}
 	}
+	vlogf := func(format string, args ...any) {
+		if cfg.Verbose && !cfg.Quiet {
+			_, _ = fmt.Fprintf(cfg.LogWriter, "[%s] [v] "+format+"\n", append([]any{cfg.ProjectName}, args...)...)
+		}
+	}
+	var progressCb func([]byte)
+	if cfg.Verbose && !cfg.Quiet {
+		progressCb = func(chunk []byte) {
+			_, _ = cfg.LogWriter.Write(chunk)
+		}
+	}
+
+	vlogf("state=%s objdir=%s depth_target=%d filter=%t blobless=%t stall=%s retries=%d",
+		statePath, cfg.ObjDir, st.DepthTarget, st.UseFilter, cfg.WantBlobless, cfg.StallTimeout, cfg.MaxRetries)
 
 	// Configure partial-clone promisor settings when using --filter=blob:none.
 	if st.UseFilter && cfg.Runner == nil {
+		vlogf("configuring partialclone/promisor for remote %s", cfg.RemoteName)
 		configurePromisor(ctx, execFn, env, cfg.RemoteName, true)
 	}
 
@@ -148,11 +163,16 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			res, runErr := execFn(ctx, buildArgs(), gitexec.Options{
+			cmdArgs := buildArgs()
+			vlogf("> git %s", strings.Join(cmdArgs, " "))
+			cmdStart := time.Now()
+			res, runErr := execFn(ctx, cmdArgs, gitexec.Options{
 				Env:          env,
 				StdinData:    stdinData,
 				StallTimeout: cfg.StallTimeout,
+				OnProgress:   progressCb,
 			})
+			vlogf("< exit=%d stalled=%t elapsed=%s", res.ExitCode, res.Stalled, time.Since(cmdStart).Round(time.Millisecond))
 			if ctx.Err() != nil && !res.Stalled {
 				return ctx.Err()
 			}
@@ -172,6 +192,9 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				}
 				kind = Classify(outMsg, res.ExitCode)
 				reason = lastLine(outMsg, res.ExitCode)
+				if cfg.Verbose && outMsg != "" && !cfg.Quiet {
+					_, _ = fmt.Fprintf(cfg.LogWriter, "[%s] [v] output:\n%s\n", cfg.ProjectName, outMsg)
+				}
 			}
 
 			if kind == KindNoFilter && allowNoFilter && st.UseFilter {
@@ -190,6 +213,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 
 			// Remove stale lock files left by killed/stalled git processes so
 			// the retry does not loop forever on "cannot lock ref".
+			vlogf("cleaning stale git lock files in %s", cfg.GitDir)
 			cleanupStaleLocks(cfg.GitDir)
 
 			attempts++
@@ -229,6 +253,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 			st.CurrentDepth = 1
 		}
 		captureTargetOID(ctx, execFn, env, st)
+		vlogf("captured TargetOID=%s", st.TargetOID)
 		if st.DepthTarget == 1 {
 			if cfg.WantBlobless || !st.UseFilter {
 				st.Phase = PhaseDone
@@ -311,10 +336,13 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				refs = []string{"FETCH_HEAD"}
 			}
 		}
+		vlogf("listing missing blobs for refs=%v", refs)
+		listStart := time.Now()
 		missing, err := listMissingBlobs(ctx, streamFn, env, refs, cfg.StallTimeout)
 		if err != nil {
 			return st, fmt.Errorf("list missing blobs: %w", err)
 		}
+		vlogf("found %d missing blobs in %s", len(missing), time.Since(listStart).Round(time.Millisecond))
 		if len(missing) > 0 {
 			logf("phase 3/3: %d missing blobs (batch=%d)", len(missing), st.BlobBatch)
 			total := len(missing)
@@ -351,8 +379,8 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 
 	// Phase 4: Clean up state file after success.
 	ClearState(statePath)
-	if st.DropsSurvived > 0 {
-		logf("complete (survived %d drops)", st.DropsSurvived)
+	if st.DropsSurvived > 0 || cfg.Verbose {
+		logf("complete (drops=%d, blobs=%d, target_oid=%s)", st.DropsSurvived, st.BlobsFetched, st.TargetOID)
 	}
 	return st, nil
 }
