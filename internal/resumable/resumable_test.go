@@ -38,6 +38,13 @@ func TestClassify(t *testing.T) {
 			t.Errorf("Classify(%q, %d) = %v, want %v", tc.out, tc.code, got, tc.want)
 		}
 	}
+
+	if !IsConnectError("TLS connect error: error:0A000126:SSL routines::unexpected eof while reading") {
+		t.Errorf("expected TLS connect error to be detected as connect error")
+	}
+	if IsConnectError("fatal: early EOF\nfatal: index-pack failed") {
+		t.Errorf("expected mid-transfer early EOF NOT to be treated as connect error")
+	}
 }
 
 func TestStateSaveLoadClear(t *testing.T) {

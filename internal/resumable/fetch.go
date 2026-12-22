@@ -182,6 +182,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 
 			var kind ErrorKind
 			var reason string
+			shrinkBatch := true
 			if res.Stalled {
 				kind = KindTransient
 				reason = fmt.Sprintf("stalled after %s", cfg.StallTimeout.Round(time.Second))
@@ -192,6 +193,9 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				}
 				kind = Classify(outMsg, res.ExitCode)
 				reason = lastLine(outMsg, res.ExitCode)
+				if IsConnectError(outMsg) {
+					shrinkBatch = false
+				}
 				if cfg.Verbose && outMsg != "" && !cfg.Quiet {
 					_, _ = fmt.Fprintf(cfg.LogWriter, "[%s] [v] output:\n%s\n", cfg.ProjectName, outMsg)
 				}
@@ -218,8 +222,10 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 
 			attempts++
 			st.DropsSurvived++
-			if onDrop != nil {
+			if onDrop != nil && shrinkBatch {
 				onDrop()
+			} else if !shrinkBatch {
+				vlogf("connect/TLS error; keeping step/batch size unchanged")
 			}
 			_ = st.Save(statePath)
 

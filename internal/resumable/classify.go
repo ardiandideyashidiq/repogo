@@ -78,6 +78,35 @@ func Classify(output string, exitCode int) ErrorKind {
 	return KindTransient
 }
 
+var connectErrorPatterns = []string{
+	"tls connect error",
+	"ssl_connect",
+	"unexpected eof while reading",
+	"could not resolve host",
+	"failed to connect",
+	"connection refused",
+	"connection timed out",
+	"network is unreachable",
+	"temporary failure in name resolution",
+	"http 429",
+	"http 502",
+	"http 503",
+	"http 504",
+}
+
+// IsConnectError reports whether an error happened before data transfer began
+// (TLS handshake drop, DNS failure, refused/unreachable, 429/5xx). For these,
+// shrinking blob_batch or history_step does not help and should be skipped.
+func IsConnectError(output string) bool {
+	low := strings.ToLower(output)
+	for _, p := range connectErrorPatterns {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // NextBackoff returns the next exponential backoff duration with ±15% jitter.
 func NextBackoff(cur time.Duration) time.Duration {
 	if cur < InitialBackoff {
