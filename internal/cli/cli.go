@@ -314,8 +314,22 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		LogWriter:    stderr,
 	})
 	if summary != nil {
-		_, _ = fmt.Fprintf(stdout, "synced %d/%d projects (failed: %d, drops survived: %d)\n",
-			summary.Succeeded, summary.Total, summary.Failed, summary.DropsSurvived)
+		_, _ = fmt.Fprintln(stdout, "Sync summary:")
+		_, _ = fmt.Fprintf(stdout, "  Projects : %d/%d succeeded (skipped: %d, failed: %d)\n",
+			summary.Succeeded, summary.Total, summary.Skipped, summary.Failed)
+		_, _ = fmt.Fprintf(stdout, "  Retries  : %d\n", summary.DropsSurvived)
+		_, _ = fmt.Fprintf(stdout, "  Started  : %s\n", summary.StartedAt.Format("2006-01-02 15:04:05"))
+		_, _ = fmt.Fprintf(stdout, "  Finished : %s\n", summary.FinishedAt.Format("2006-01-02 15:04:05"))
+		_, _ = fmt.Fprintf(stdout, "  Elapsed  : %s\n", summary.Elapsed.Round(time.Millisecond))
+		if summary.SpeedSamples > 0 {
+			_, _ = fmt.Fprintf(stdout, "  Speed    : min %s | avg %s | max %s (%d samples)\n",
+				formatSpeed(summary.MinSpeedBps),
+				formatSpeed(summary.AvgSpeedBps),
+				formatSpeed(summary.MaxSpeedBps),
+				summary.SpeedSamples)
+		} else {
+			_, _ = fmt.Fprintln(stdout, "  Speed    : n/a")
+		}
 		if summary.Failed > 0 {
 			_, _ = fmt.Fprintln(stderr, "Failed projects:")
 			for _, r := range summary.Results {
@@ -326,6 +340,19 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		}
 	}
 	return err
+}
+
+func formatSpeed(bps float64) string {
+	switch {
+	case bps >= 1024*1024*1024:
+		return fmt.Sprintf("%.2f GiB/s", bps/(1024*1024*1024))
+	case bps >= 1024*1024:
+		return fmt.Sprintf("%.2f MiB/s", bps/(1024*1024))
+	case bps >= 1024:
+		return fmt.Sprintf("%.1f KiB/s", bps/1024)
+	default:
+		return fmt.Sprintf("%.0f B/s", bps)
+	}
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) error {

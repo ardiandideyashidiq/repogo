@@ -53,6 +53,8 @@ type Config struct {
 	LogWriter    io.Writer
 	Runner       Runner
 	StreamRunner StreamRunner
+	SpeedStats   *SpeedStats
+	OnRetry      func()
 }
 
 // Fetch executes the 4-phase sabr-inspired resumable fetch for one project.
@@ -115,9 +117,14 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		}
 	}
 	var progressCb func([]byte)
-	if cfg.Verbose && !cfg.Quiet {
+	if (cfg.Verbose && !cfg.Quiet) || cfg.SpeedStats != nil {
 		progressCb = func(chunk []byte) {
-			_, _ = cfg.LogWriter.Write(chunk)
+			if cfg.SpeedStats != nil {
+				cfg.SpeedStats.Observe(chunk)
+			}
+			if cfg.Verbose && !cfg.Quiet {
+				_, _ = cfg.LogWriter.Write(chunk)
+			}
 		}
 	}
 
@@ -222,6 +229,9 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 
 			attempts++
 			st.DropsSurvived++
+			if cfg.OnRetry != nil {
+				cfg.OnRetry()
+			}
 			if onDrop != nil && shrinkBatch {
 				onDrop()
 			} else if !shrinkBatch {

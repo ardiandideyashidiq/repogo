@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -32,20 +33,23 @@ type Bar struct {
 	rows int
 	cols int
 
-	total  int
-	done   int
-	active int
-	failed int
-	drops  int
+	total     int
+	done      int
+	active    int
+	failed    int
+	retries   int
+	startedAt time.Time
 
 	winchCh chan os.Signal
+	stopCh  chan struct{}
 }
 
 // NewBar constructs a sticky bottom progress bar attached to w.
 func NewBar(w io.Writer, total int, enable bool) *Bar {
 	b := &Bar{
-		w:     w,
-		total: total,
+		w:         w,
+		total:     total,
+		startedAt: time.Now(),
 	}
 	if !enable || w == nil {
 		return b
@@ -82,12 +86,15 @@ func (b *Bar) Start() {
 	if !b.enabled {
 		return
 	}
+	b.startedAt = time.Now()
 	b.applyScrollRegionLocked()
 	b.drawLocked()
 
 	b.winchCh = make(chan os.Signal, 1)
+	b.stopCh = make(chan struct{})
 	signal.Notify(b.winchCh, syscall.SIGWINCH)
 	go b.watchResize()
+	go b.tickClock()
 }
 
 func (b *Bar) watchResize() {
@@ -108,6 +115,25 @@ func (b *Bar) watchResize() {
 	}
 }
 
+func (b *Bar) tickClock() {
+	t := time.NewTicker(1 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			b.mu.Lock()
+			if b.closed || !b.enabled {
+				b.mu.Unlock()
+				return
+			}
+			b.drawLocked()
+			b.mu.Unlock()
+		case <-b.stopCh:
+			return
+		}
+	}
+}
+
 func (b *Bar) applyScrollRegionLocked() {
 	// Set scrolling region to rows 1..(rows-1), keeping row `rows` pinned.
 	_, _ = fmt.Fprintf(b.w, "\x1b[1;%dr\x1b[%d;1H", b.rows-1, b.rows-1)
@@ -122,20 +148,20 @@ func (b *Bar) Write(p []byte) (int, error) {
 }
 
 // Update refreshes the progress counters and redraws the pinned bottom bar.
-func (b *Bar) Update(done, active, failed, drops int) {
+func (b *Bar) Update(done, active, failed, retries int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.done = done
 	b.active = active
 	b.failed = failed
-	b.drops = drops
+	b.retries = retries
 	if b.enabled && !b.closed {
 		b.drawLocked()
 	}
 }
 
 func (b *Bar) drawLocked() {
-	line := FormatBar(b.done, b.total, b.active, b.failed, b.drops, b.cols)
+	line := FormatBar(b.done, b.total, b.active, b.failed, b.retries, time.Since(b.startedAt), b.cols)
 	// Save cursor (\x1b7), jump to bottom row, clear line, print bar, restore cursor (\x1b8).
 	_, _ = fmt.Fprintf(b.w, "\x1b7\x1b[%d;1H\x1b[2K%s\x1b8", b.rows, line)
 }
@@ -148,6 +174,10 @@ func (b *Bar) Close() {
 		return
 	}
 	b.closed = true
+	if b.stopCh != nil {
+		close(b.stopCh)
+		b.stopCh = nil
+	}
 	if b.winchCh != nil {
 		signal.Stop(b.winchCh)
 		close(b.winchCh)
@@ -160,20 +190,33 @@ func (b *Bar) Close() {
 	_, _ = fmt.Fprintf(b.w, "\x1b[%d;1H\x1b[2K\x1b[r\x1b[%d;1H", b.rows, b.rows)
 }
 
-// FormatBar renders a single-line ASCII/Unicode progress bar fitting within maxCols.
-func FormatBar(done, total, active, failed, drops, maxCols int) string {
+// FormatBar renders a single-line progress bar with elapsed time, ETA, and
+// retries fitting within maxCols.
+func FormatBar(done, total, active, failed, retries int, elapsed time.Duration, maxCols int) string {
 	pct := 0
 	if total > 0 {
 		pct = min(100, done*100/total)
 	}
-	suffix := fmt.Sprintf(" %d%% | active: %d | fail: %d | drops: %d", pct, active, failed, drops)
-	prefix := fmt.Sprintf("[%d/%d] ", done, total)
+	etaStr := "--:--"
+	if done > 0 && done < total && elapsed > 0 {
+		rate := float64(done) / elapsed.Seconds()
+		if rate > 0 {
+			rem := time.Duration(float64(total-done)/rate) * time.Second
+			etaStr = formatClock(rem)
+		}
+	} else if total > 0 && done >= total {
+		etaStr = "00:00"
+	}
 
-	barWidth := 24
+	prefix := fmt.Sprintf("[%d/%d] ", done, total)
+	suffix := fmt.Sprintf(" %d%% | act:%d fail:%d ret:%d | %s ETA %s",
+		pct, active, failed, retries, formatClock(elapsed), etaStr)
+
+	barWidth := 20
 	if maxCols > 0 {
 		avail := maxCols - len(prefix) - len(suffix) - 2
 		if avail < 6 {
-			return truncate(fmt.Sprintf("%s%s", prefix, strings.TrimSpace(suffix)), maxCols)
+			return truncate(prefix+strings.TrimSpace(suffix), maxCols)
 		}
 		if avail < barWidth {
 			barWidth = avail
@@ -186,6 +229,20 @@ func FormatBar(done, total, active, failed, drops, maxCols int) string {
 	}
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 	return truncate(prefix+bar+suffix, maxCols)
+}
+
+func formatClock(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	sec := int64(d.Round(time.Second).Seconds())
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
 func truncate(s string, maxCols int) string {

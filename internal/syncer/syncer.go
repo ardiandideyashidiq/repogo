@@ -39,16 +39,25 @@ type Options struct {
 // ProjectResult reports the sync outcome for a single project.
 type ProjectResult struct {
 	Project       manifest.Project
+	Skipped       bool
 	DropsSurvived int
 	Err           error
 }
 
-// Summary aggregates results across all projects in a sync run.
+// Summary aggregates results and telemetry across all projects in a sync run.
 type Summary struct {
 	Total         int
 	Succeeded     int
+	Skipped       int
 	Failed        int
 	DropsSurvived int
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	Elapsed       time.Duration
+	MinSpeedBps   float64
+	MaxSpeedBps   float64
+	AvgSpeedBps   float64
+	SpeedSamples  int
 	Results       []ProjectResult
 }
 
@@ -64,17 +73,22 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 		opts.Jobs = 1
 	}
 
+	startedAt := time.Now()
 	summary := &Summary{
-		Total:   len(m.Projects),
-		Results: make([]ProjectResult, len(m.Projects)),
+		Total:     len(m.Projects),
+		StartedAt: startedAt,
+		Results:   make([]ProjectResult, len(m.Projects)),
 	}
 	if len(m.Projects) == 0 {
+		summary.FinishedAt = time.Now()
+		summary.Elapsed = summary.FinishedAt.Sub(summary.StartedAt)
 		return summary, nil
 	}
 
 	sem := make(chan struct{}, opts.Jobs)
 	var wg sync.WaitGroup
-	var doneCount, activeCount, failedCount, dropsCount atomic.Int64
+	var doneCount, activeCount, failedCount, retriesCount atomic.Int64
+	var speedStats resumable.SpeedStats
 
 	bar := ui.NewBar(opts.LogWriter, len(m.Projects), !opts.Quiet && !opts.NoProgress)
 	bar.Start()
@@ -85,8 +99,13 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 			int(doneCount.Load()),
 			int(activeCount.Load()),
 			int(failedCount.Load()),
-			int(dropsCount.Load()),
+			int(retriesCount.Load()),
 		)
+	}
+
+	onRetry := func() {
+		retriesCount.Add(1)
+		updateBar()
 	}
 
 	for i, proj := range m.Projects {
@@ -114,9 +133,10 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			drops, err := syncOne(ctx, opts.TopDir, p, opts, bar)
+			skipped, drops, err := syncOne(ctx, opts.TopDir, p, opts, bar, &speedStats, onRetry)
 			summary.Results[idx] = ProjectResult{
 				Project:       p,
+				Skipped:       skipped,
 				DropsSurvived: drops,
 				Err:           err,
 			}
@@ -125,17 +145,27 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 			if err != nil {
 				failedCount.Add(1)
 			}
-			if drops > 0 {
-				dropsCount.Add(int64(drops))
-			}
 			updateBar()
 		}(i, proj)
 	}
 
 	wg.Wait()
 
+	summary.FinishedAt = time.Now()
+	summary.Elapsed = summary.FinishedAt.Sub(summary.StartedAt)
+	snap := speedStats.Snapshot()
+	summary.SpeedSamples = snap.Samples
+	if snap.Samples > 0 {
+		summary.MinSpeedBps = snap.MinBps
+		summary.MaxSpeedBps = snap.MaxBps
+		summary.AvgSpeedBps = snap.SumBps / float64(snap.Samples)
+	}
+
 	for _, r := range summary.Results {
 		summary.DropsSurvived += r.DropsSurvived
+		if r.Skipped {
+			summary.Skipped++
+		}
 		if r.Err != nil {
 			summary.Failed++
 		} else {
@@ -210,7 +240,15 @@ func writeSyncedMarker(gitDir string, m syncedMarker) error {
 	return os.Rename(tmpName, path)
 }
 
-func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Options, logW io.Writer) (int, error) {
+func syncOne(
+	ctx context.Context,
+	topDir string,
+	p manifest.Project,
+	opts Options,
+	logW io.Writer,
+	speedStats *resumable.SpeedStats,
+	onRetry func(),
+) (bool, int, error) {
 	start := time.Now()
 	worktree := filepath.Join(topDir, filepath.FromSlash(p.Path))
 	gitDir := filepath.Join(worktree, ".git")
@@ -238,14 +276,14 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	// resuming at e.g. 90% jumps instantly to the remaining 10%.
 	if !opts.Force && canFastSkip(gitDir, p, depth, opts.WantBlobless) {
 		vlogf("fast-skip: already synced (use -force to re-sync)")
-		return 0, nil
+		return true, 0, nil
 	}
 
 	if err := os.MkdirAll(worktree, 0o755); err != nil {
-		return 0, fmt.Errorf("mkdir worktree %s: %w", worktree, err)
+		return false, 0, fmt.Errorf("mkdir worktree %s: %w", worktree, err)
 	}
 	if err := os.MkdirAll(sharedObjects, 0o755); err != nil {
-		return 0, fmt.Errorf("mkdir objdir %s: %w", objDir, err)
+		return false, 0, fmt.Errorf("mkdir objdir %s: %w", objDir, err)
 	}
 
 	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
@@ -253,19 +291,19 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 			Dir:          worktree,
 			StallTimeout: 30 * time.Second,
 		}); err != nil {
-			return 0, fmt.Errorf("git init %s: %w", p.Path, err)
+			return false, 0, fmt.Errorf("git init %s: %w", p.Path, err)
 		}
 	}
 
 	// Wire objects/info/alternates so plain git commands (git status, git log,
 	// git diff) work seamlessly inside every synced project worktree.
 	if err := ensureAlternates(gitDir, sharedObjects); err != nil {
-		return 0, err
+		return false, 0, err
 	}
 	vlogf("alternates -> %s", sharedObjects)
 
 	if err := ensureRemote(ctx, worktree, p.RemoteName, p.RemoteURL); err != nil {
-		return 0, err
+		return false, 0, err
 	}
 
 	refspecs := buildRefSpecs(p)
@@ -290,13 +328,15 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 		Quiet:        opts.Quiet,
 		Verbose:      opts.Verbose,
 		LogWriter:    logW,
+		SpeedStats:   speedStats,
+		OnRetry:      onRetry,
 	})
 	drops := 0
 	if st != nil {
 		drops = st.DropsSurvived
 	}
 	if err != nil {
-		return drops, err
+		return false, drops, err
 	}
 
 	checkoutTarget := "FETCH_HEAD"
@@ -346,11 +386,11 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 		} else if detail == "" && err != nil {
 			detail = err.Error()
 		}
-		return drops, fmt.Errorf("checkout %s (%s): %s", p.Path, checkoutTarget, detail)
+		return false, drops, fmt.Errorf("checkout %s (%s): %s", p.Path, checkoutTarget, detail)
 	}
 
 	if err := applyLinksAndCopies(topDir, worktree, p); err != nil {
-		return drops, err
+		return false, drops, err
 	}
 	targetOID := ""
 	if st != nil {
@@ -365,7 +405,7 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	})
 	vlogf("sync done in %s (drops=%d)", time.Since(start).Round(time.Millisecond), drops)
 
-	return drops, nil
+	return false, drops, nil
 }
 
 // EnsureAlternates writes sharedObjects into <gitDir>/objects/info/alternates.

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestBarDisabledForNonTTY(t *testing.T) {
@@ -27,15 +28,18 @@ func TestBarDisabledForNonTTY(t *testing.T) {
 }
 
 func TestFormatBar(t *testing.T) {
-	line := FormatBar(50, 100, 4, 1, 3, 80)
+	line := FormatBar(50, 100, 4, 1, 3, 50*time.Second, 100)
 	if !strings.Contains(line, "[50/100]") || !strings.Contains(line, "50%") {
 		t.Fatalf("unexpected bar format: %q", line)
 	}
-	if !strings.Contains(line, "active: 4") || !strings.Contains(line, "fail: 1") || !strings.Contains(line, "drops: 3") {
+	if !strings.Contains(line, "act:4") || !strings.Contains(line, "fail:1") || !strings.Contains(line, "ret:3") {
 		t.Fatalf("missing counters in bar: %q", line)
 	}
+	if !strings.Contains(line, "00:50 ETA 00:50") {
+		t.Fatalf("missing elapsed/ETA in bar: %q", line)
+	}
 
-	narrow := FormatBar(1, 2, 1, 0, 0, 30)
+	narrow := FormatBar(1, 2, 1, 0, 0, time.Second, 30)
 	if len([]rune(narrow)) > 30 {
 		t.Fatalf("expected bar truncated to 30 cols, got %d: %q", len([]rune(narrow)), narrow)
 	}
