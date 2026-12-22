@@ -305,21 +305,35 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	}
 
 	// Checkout exact target OID with lazy fetch disabled so nothing silently
-	// triggers a one-shot download.
-	vlogf("checkout --force %s (GIT_NO_LAZY_FETCH=1)", checkoutTarget)
+	// triggers a one-shot download. Checkout is a local disk operation (large
+	// repos like prebuilts/clang can exceed 8 GB), so give it a generous timeout
+	// and never kill it with the network stall timeout.
+	checkoutArgs := []string{"checkout", "--force", checkoutTarget}
+	if opts.Verbose {
+		checkoutArgs = []string{"checkout", "--progress", "--force", checkoutTarget}
+	} else {
+		checkoutArgs = []string{"checkout", "--quiet", "--force", checkoutTarget}
+	}
+	vlogf("%s (GIT_NO_LAZY_FETCH=1)", strings.Join(checkoutArgs, " "))
 	checkoutEnv := append(os.Environ(),
 		"GIT_DIR="+gitDir,
 		"GIT_WORK_TREE="+worktree,
 		"GIT_OBJECT_DIRECTORY="+sharedObjects,
 		"GIT_NO_LAZY_FETCH=1",
 	)
-	res, err := gitexec.RunWithWatchdog(ctx, []string{"checkout", "--quiet", "--force", checkoutTarget}, gitexec.Options{
+	res, err := gitexec.RunWithWatchdog(ctx, checkoutArgs, gitexec.Options{
 		Dir:          worktree,
 		Env:          checkoutEnv,
-		StallTimeout: 60 * time.Second,
+		StallTimeout: 10 * time.Minute,
 	})
 	if err != nil || res.ExitCode != 0 {
-		return drops, fmt.Errorf("checkout %s (%s): %s", p.Path, checkoutTarget, res.Output)
+		detail := res.Output
+		if res.Stalled {
+			detail = "timed out waiting for checkout after 10m"
+		} else if detail == "" && err != nil {
+			detail = err.Error()
+		}
+		return drops, fmt.Errorf("checkout %s (%s): %s", p.Path, checkoutTarget, detail)
 	}
 
 	if err := applyLinksAndCopies(topDir, worktree, p); err != nil {
