@@ -20,6 +20,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Install UPX
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq upx-ucl
+
       - name: Build cross-platform binaries
         env:
           VERSION: ${{ github.ref_name }}
@@ -33,13 +36,14 @@ jobs:
             -X github.com/ardiandideyashidiq/repogo/internal/version.Commit=${COMMIT} \
             -X github.com/ardiandideyashidiq/repogo/internal/version.BuildDate=${DATE}"
 
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          for target in linux/amd64 linux/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
             OUT="dist/repogo-${GOOS}-${GOARCH}"
             echo "Building ${OUT}..."
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
               go build -trimpath -ldflags="${LDFLAGS}" -o "${OUT}" ./cmd/repogo
+            upx --best --lzma "${OUT}"
           done
 
           (cd dist && sha256sum repogo-* > SHA256SUMS.txt)

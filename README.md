@@ -66,7 +66,7 @@ make test    # go test -race -v ./...
 make fmt     # gofmt -s -w .
 ```
 
-Releases trigger automatically via GitHub Actions on `v*` tag pushes (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` + `SHA256SUMS.txt`).
+Releases trigger automatically via GitHub Actions on `v*` tag pushes (`linux/amd64`, `linux/arm64`, UPX-compressed + `SHA256SUMS.txt`).
 
 ## License
 
