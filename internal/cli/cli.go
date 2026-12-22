@@ -104,7 +104,8 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	repoURL := fsFlags.String("u", "", "manifest repository URL (required)")
 	branch := fsFlags.String("b", "lineage-23.2", "manifest branch")
 	manifestName := fsFlags.String("m", "default.xml", "manifest XML file name")
-	depth := fsFlags.Int("depth", 0, "default shallow depth (0 = full history)")
+	depth := fsFlags.Int("depth", 1, "default shallow depth (default: 1; -depth 1 is ignored)")
+	unshallow := fsFlags.Bool("unshallow", false, "fetch full history instead of shallow depth 1")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 
 	if err := fsFlags.Parse(args); err != nil {
@@ -112,6 +113,12 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	if strings.TrimSpace(*repoURL) == "" {
 		return usageError{msg: "missing required flag -u <manifest-url>"}
+	}
+	effectiveDepth := *depth
+	if *unshallow {
+		effectiveDepth = 0
+	} else if effectiveDepth <= 0 {
+		effectiveDepth = 1
 	}
 
 	topDir, err := os.Getwd()
@@ -203,7 +210,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		ManifestName: *manifestName,
 		Branch:       *branch,
 		URL:          *repoURL,
-		Depth:        *depth,
+		Depth:        effectiveDepth,
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -223,7 +230,8 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fsFlags.SetOutput(stderr)
 
 	jobs := fsFlags.Int("j", defaultJobs, "number of concurrent projects to sync")
-	depth := fsFlags.Int("depth", 0, "override shallow depth (0 = manifest/full)")
+	depth := fsFlags.Int("depth", 1, "shallow depth (default: 1; -depth 1 is ignored)")
+	unshallow := fsFlags.Bool("unshallow", false, "fetch full history (unshallow existing shallow repos)")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
@@ -236,6 +244,16 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
+	depthFlagSet := false
+	fsFlags.Visit(func(f *flag.Flag) {
+		if f.Name == "depth" {
+			depthFlagSet = true
+		}
+	})
+	if depthFlagSet && *depth == 1 && !*unshallow && *verbose {
+		_, _ = fmt.Fprintln(stderr, "repogo: -depth 1 is already the default and is ignored")
+	}
+
 	topDir, err := findTopDir()
 	if err != nil {
 		return err
@@ -243,7 +261,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 
 	manifestName := "default.xml"
 	manifestURL := ""
-	metaDepth := 0
+	metaDepth := 1
 	if data, err := os.ReadFile(filepath.Join(topDir, ".repo", "repogo.json")); err == nil {
 		var meta initMeta
 		if json.Unmarshal(data, &meta) == nil {
@@ -255,8 +273,15 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		}
 	}
 
-	effectiveDepth := *depth
-	if effectiveDepth == 0 {
+	effectiveDepth := 1
+	switch {
+	case *unshallow:
+		effectiveDepth = 0
+	case depthFlagSet && *depth > 1:
+		effectiveDepth = *depth
+	case metaDepth == 0:
+		effectiveDepth = 0
+	case metaDepth > 1:
 		effectiveDepth = metaDepth
 	}
 
@@ -273,6 +298,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		TopDir:       topDir,
 		Jobs:         *jobs,
 		Depth:        effectiveDepth,
+		Unshallow:    *unshallow || effectiveDepth == 0,
 		UseFilter:    !*noFilter,
 		WantBlobless: *wantBlobless,
 		StallTimeout: *stall,

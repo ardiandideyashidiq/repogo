@@ -52,11 +52,14 @@ make compress    # optional UPX LZMA compression (~1.1 MB)
 ## Usage
 
 ```bash
-# 1. Initialize a workspace (e.g. minimal LineageOS recovery manifest)
-repogo init -u https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git -b lineage-23.2 -depth 1
+# 1. Initialize a workspace (defaults to shallow depth 1)
+repogo init -u https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git -b lineage-23.2
 
-# 2. Sync all projects concurrently with resumable fetches
+# 2. Sync all projects concurrently with resumable fetches (default: depth 1)
 repogo sync -j 4 -stall-timeout 30s
+
+# Optional: unshallow existing shallow repos / fetch full history
+repogo sync -unshallow -j 4
 
 # 3. Inspect in-progress resumable state after Ctrl+C / drop
 repogo status
@@ -72,10 +75,12 @@ repogo version
 | `init` | `-u` | *(required)* | Manifest repository URL |
 | `init` | `-b` | `lineage-23.2` | Manifest branch |
 | `init` | `-m` | `default.xml` | Manifest XML filename |
-| `init` | `-depth` | `0` | Default shallow depth (`0` = full history) |
+| `init` | `-depth` | `1` | Shallow depth (`-depth 1` is default & ignored) |
+| `init` | `-unshallow` | `false` | Fetch full history instead of shallow depth `1` |
 | `init` / `sync` | `-stall-timeout` | `45s` | Inactivity timeout before terminating a stalled `git` process |
 | `sync` | `-j` | `min(GOMAXPROCS, 4)` | Concurrent project workers |
-| `sync` | `-depth` | `0` | Override shallow depth |
+| `sync` | `-depth` | `1` | Shallow depth (`-depth 1` is default & ignored) |
+| `sync` | `-unshallow` | `false` | Fetch full history (unshallow existing shallow repos) |
 | `sync` | `-retries` | `0` | Max transient retries per step (`0` = unlimited) |
 | `sync` | `-no-filter` | `false` | Disable `--filter=blob:none` |
 | `sync` | `-blobless` | `false` | Skip Phase 3 blob fetch |

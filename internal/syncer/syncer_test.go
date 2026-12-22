@@ -91,6 +91,28 @@ func TestSyncEndToEndLocalRepoAndAlternates(t *testing.T) {
 		t.Fatalf("expected clean git status via alternates, got %q", statusOut)
 	}
 
+	// Default depth is 1 (shallow).
+	commitCount := runGit(t, wt, "rev-list", "--count", "HEAD")
+	if commitCount != "1" {
+		t.Fatalf("expected default shallow commit count 1, got %s", commitCount)
+	}
+
+	// Unshallow fetches full history (all 3 commits).
+	_, err = Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         2,
+		Unshallow:    true,
+		UseFilter:    true,
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Unshallow Sync failed: %v", err)
+	}
+	unshallowedCount := runGit(t, wt, "rev-list", "--count", "HEAD")
+	if unshallowedCount != "3" {
+		t.Fatalf("expected unshallowed commit count 3, got %s", unshallowedCount)
+	}
+
 	copied, err := os.ReadFile(filepath.Join(wsDir, "COPIED.txt"))
 	if err != nil || string(copied) != strings.Repeat("line\n", 3) {
 		t.Fatalf("unexpected copied file content: %q (err=%v)", string(copied), err)

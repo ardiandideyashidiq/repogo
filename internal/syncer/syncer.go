@@ -21,6 +21,7 @@ type Options struct {
 	TopDir       string
 	Jobs         int
 	Depth        int
+	Unshallow    bool
 	UseFilter    bool
 	WantBlobless bool
 	StallTimeout time.Duration
@@ -159,8 +160,14 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 	}
 
 	depth := opts.Depth
-	if depth == 0 && p.CloneDepth > 0 {
-		depth = p.CloneDepth
+	if opts.Unshallow {
+		depth = 0
+	} else if depth == 0 {
+		if p.CloneDepth > 0 {
+			depth = p.CloneDepth
+		} else {
+			depth = 1
+		}
 	}
 
 	refspecs := buildRefSpecs(p)
