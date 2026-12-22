@@ -321,11 +321,24 @@ func syncOne(ctx context.Context, topDir string, p manifest.Project, opts Option
 		"GIT_OBJECT_DIRECTORY="+sharedObjects,
 		"GIT_NO_LAZY_FETCH=1",
 	)
+	var checkoutProgress func([]byte)
+	if opts.Verbose && !opts.Quiet {
+		checkoutProgress = func(chunk []byte) {
+			_, _ = logW.Write(chunk)
+		}
+	}
+	stopHeartbeat := startHeartbeat(ctx, 10*time.Second, func(elapsed time.Duration) {
+		if !opts.Quiet {
+			_, _ = fmt.Fprintf(logW, "[%s] still checking out... (%s elapsed)\n", p.Path, elapsed.Round(time.Second))
+		}
+	})
 	res, err := gitexec.RunWithWatchdog(ctx, checkoutArgs, gitexec.Options{
 		Dir:          worktree,
 		Env:          checkoutEnv,
 		StallTimeout: 10 * time.Minute,
+		OnProgress:   checkoutProgress,
 	})
+	stopHeartbeat()
 	if err != nil || res.ExitCode != 0 {
 		detail := res.Output
 		if res.Stalled {
@@ -525,4 +538,29 @@ func copyFilePreserveMode(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// startHeartbeat periodically calls onTick with elapsed time until the
+// returned stop function is called or ctx is canceled.
+func startHeartbeat(ctx context.Context, interval time.Duration, onTick func(elapsed time.Duration)) func() {
+	start := time.Now()
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				onTick(time.Since(start))
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return func() {
+		once.Do(func() { close(done) })
+	}
 }
