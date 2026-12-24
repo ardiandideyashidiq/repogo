@@ -80,11 +80,59 @@ chmod +x "${tmp}/repogo"
 mv -f "${tmp}/repogo" "${bindir}/repogo"
 say "==> Installed $("${bindir}/repogo" version) to ${bindir}/repogo"
 
+add_to_profile() {
+  rc="$1"
+  line="$2"
+  mkdir -p "$(dirname "$rc")" 2>/dev/null || return 1
+  if [ -f "$rc" ] && grep -Fqs "$bindir" "$rc"; then
+    return 2
+  fi
+  {
+    printf '\n# Added by repogo installer\n%s\n' "$line"
+  } >> "$rc" 2>/dev/null || return 1
+  return 0
+}
+
 case ":${PATH}:" in
   *":${bindir}:"*) ;;
   *)
+    shell_name=$(basename "${SHELL:-sh}")
+    rc_file=""
+    rc_line="export PATH=\"${bindir}:\$PATH\""
+    case "$shell_name" in
+      zsh) rc_file="$HOME/.zshrc" ;;
+      bash) rc_file="$HOME/.bashrc" ;;
+      fish)
+        rc_file="$HOME/.config/fish/config.fish"
+        rc_line="fish_add_path \"${bindir}\""
+        ;;
+      *)
+        if [ -f "$HOME/.bashrc" ]; then
+          rc_file="$HOME/.bashrc"
+        elif [ -f "$HOME/.zshrc" ]; then
+          rc_file="$HOME/.zshrc"
+        else
+          rc_file="$HOME/.profile"
+        fi
+        ;;
+    esac
+
+    rc_status=0
+    add_to_profile "$rc_file" "$rc_line" || rc_status=$?
     say ""
-    say "Note: ${bindir} is not in your PATH. Add it with:"
-    say "  export PATH=\"${bindir}:\$PATH\""
+    if [ "$rc_status" -eq 0 ]; then
+      say "==> Added ${bindir} to PATH in ${rc_file}"
+      if [ "$shell_name" = "fish" ]; then
+        say "    Reload your shell or run: source ${rc_file}"
+      else
+        say "    Reload your shell or run: export PATH=\"${bindir}:\$PATH\""
+      fi
+    elif [ "$rc_status" -eq 2 ]; then
+      say "Note: ${bindir} is already configured in ${rc_file}."
+      say "      Reload your shell or run: export PATH=\"${bindir}:\$PATH\""
+    else
+      say "Note: ${bindir} is not in your PATH. Add it with:"
+      say "  ${rc_line}"
+    fi
     ;;
 esac
