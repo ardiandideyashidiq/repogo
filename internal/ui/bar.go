@@ -285,7 +285,7 @@ func formatBarInternal(done, total, active, failed, retries int, elapsed time.Du
 	}
 
 	prefix := fmt.Sprintf("[%d/%d] ", done, total)
-	suffix := fmt.Sprintf(" %d%% | act:%d fail:%d ret:%d | %s ETA %s",
+	suffix := fmt.Sprintf(" %d%% | act:%d fail:%d ret:%d | %s | ETA %s",
 		pct, active, failed, retries, formatClock(elapsed), etaStr)
 
 	barWidth := 20
