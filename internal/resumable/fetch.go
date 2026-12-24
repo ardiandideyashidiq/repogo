@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ardiandideyashidiq/repogo/internal/gitexec"
@@ -18,9 +19,10 @@ const (
 	MinHistoryStep     = 1
 	MaxHistoryStep     = 16384
 
-	DefaultBlobBatch = 128
+	DefaultBlobBatch = 512
 	MinBlobBatch     = 1
-	MaxBlobBatch     = 2048
+	MaxBlobBatch     = 16384
+	BlobWorkers      = 4
 
 	InitialBackoff = 1 * time.Second
 	MaxBackoff     = 30 * time.Second
@@ -361,44 +363,153 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		}
 		vlogf("found %d missing blobs in %s", len(missing), time.Since(listStart).Round(time.Millisecond))
 		if len(missing) > 0 {
-			logf("phase 3/3: %d missing blobs (batch=%d)", len(missing), st.BlobBatch)
+			logf("phase 3/3: %d missing blobs (batch=%d, workers=%d)", len(missing), st.BlobBatch, min(BlobWorkers, max(1, (len(missing)+st.BlobBatch-1)/st.BlobBatch)))
 			total := len(missing)
-			for idx := 0; idx < total; {
-				batchSize := min(st.BlobBatch, total-idx)
-				batch := missing[idx : idx+batchSize]
-				payload := strings.Join(batch, "\n") + "\n"
-				err := runRetry(
-					fmt.Sprintf("blob batch %d-%d/%d", idx+1, idx+batchSize, total),
-					func() []string {
-						// Use noop negotiation (same as mrzroot/sabr): without it git
-						// advertises commits already fetched in Phase 1/2 and the
-						// server omits blobs reachable from them, causing "Total 0" /
-						// "did not send all necessary objects".
-						args := []string{
-							"-c", "fetch.negotiationAlgorithm=noop",
-							"-c", "gc.auto=0",
-							"-c", "maintenance.auto=false",
-							"fetch", "--progress", "--no-write-fetch-head",
-							"--no-tags", "--recurse-submodules=no",
+			var mu sync.Mutex
+			nextIdx := 0
+			var firstErr error
+			batchCtx, cancelBatch := context.WithCancel(ctx)
+			defer cancelBatch()
+
+			workers := min(BlobWorkers, max(1, (total+st.BlobBatch-1)/st.BlobBatch))
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						mu.Lock()
+						if firstErr != nil || nextIdx >= total {
+							mu.Unlock()
+							return
 						}
-						if st.UseFilter {
-							args = append(args, "--filter=blob:none")
+						idx := nextIdx
+						batchSize := min(st.BlobBatch, total-idx)
+						nextIdx += batchSize
+						batch := missing[idx : idx+batchSize]
+						mu.Unlock()
+
+						payload := strings.Join(batch, "\n") + "\n"
+						label := fmt.Sprintf("blob batch %d-%d/%d", idx+1, idx+batchSize, total)
+						backoff := InitialBackoff
+						attempts := 0
+						for {
+							if err := batchCtx.Err(); err != nil {
+								mu.Lock()
+								if firstErr == nil {
+									firstErr = err
+								}
+								mu.Unlock()
+								return
+							}
+							// Use noop negotiation (same as mrzroot/sabr): without it git
+							// advertises commits already fetched in Phase 1/2 and the
+							// server omits blobs reachable from them, causing "Total 0" /
+							// "did not send all necessary objects".
+							args := []string{
+								"-c", "fetch.negotiationAlgorithm=noop",
+								"-c", "gc.auto=0",
+								"-c", "maintenance.auto=false",
+								"fetch", "--progress", "--no-write-fetch-head",
+								"--no-tags", "--recurse-submodules=no",
+							}
+							mu.Lock()
+							useFilter := st.UseFilter
+							mu.Unlock()
+							if useFilter {
+								args = append(args, "--filter=blob:none")
+							}
+							args = append(args, "--stdin", cfg.RemoteName)
+
+							vlogf("> git %s", strings.Join(args, " "))
+							cmdStart := time.Now()
+							res, runErr := execFn(batchCtx, args, gitexec.Options{
+								Env:          env,
+								StdinData:    payload,
+								StallTimeout: cfg.StallTimeout,
+								OnProgress:   progressCb,
+							})
+							vlogf("< exit=%d stalled=%t elapsed=%s", res.ExitCode, res.Stalled, time.Since(cmdStart).Round(time.Millisecond))
+							if batchCtx.Err() != nil && !res.Stalled {
+								mu.Lock()
+								if firstErr == nil {
+									firstErr = batchCtx.Err()
+								}
+								mu.Unlock()
+								return
+							}
+							if res.ExitCode == 0 {
+								mu.Lock()
+								st.BlobsFetched += batchSize
+								st.BlobBatch = min(MaxBlobBatch, st.BlobBatch*2)
+								_ = st.Save(statePath)
+								mu.Unlock()
+								break
+							}
+
+							var kind ErrorKind
+							var reason string
+							shrinkBatch := true
+							if res.Stalled {
+								kind = KindTransient
+								reason = fmt.Sprintf("stalled after %s", cfg.StallTimeout.Round(time.Second))
+							} else {
+								outMsg := res.Output
+								if outMsg == "" && runErr != nil {
+									outMsg = runErr.Error()
+								}
+								kind = Classify(outMsg, res.ExitCode)
+								reason = lastLine(outMsg, res.ExitCode)
+								if IsConnectError(outMsg) {
+									shrinkBatch = false
+								}
+							}
+							if kind == KindFatal {
+								logf("fatal error during %s: %s", label, reason)
+								mu.Lock()
+								if firstErr == nil {
+									firstErr = fmt.Errorf("%s: %s", label, reason)
+								}
+								mu.Unlock()
+								cancelBatch()
+								return
+							}
+
+							attempts++
+							mu.Lock()
+							st.DropsSurvived++
+							drops := st.DropsSurvived
+							if shrinkBatch {
+								st.BlobBatch = max(MinBlobBatch, st.BlobBatch/2)
+							}
+							_ = st.Save(statePath)
+							mu.Unlock()
+							if cfg.OnRetry != nil {
+								cfg.OnRetry()
+							}
+							if cfg.MaxRetries > 0 && attempts >= cfg.MaxRetries {
+								logf("exceeded %d retries during %s: %s", cfg.MaxRetries, label, reason)
+								mu.Lock()
+								if firstErr == nil {
+									firstErr = fmt.Errorf("%s: exceeded %d retries (%s)", label, cfg.MaxRetries, reason)
+								}
+								mu.Unlock()
+								cancelBatch()
+								return
+							}
+							logf("%s interrupted (%s); retrying in %s (drops survived: %d)",
+								label, reason, backoff.Round(100*time.Millisecond), drops)
+							if err := sleepContext(batchCtx, backoff); err != nil {
+								return
+							}
+							backoff = NextBackoff(backoff)
 						}
-						return append(args, "--stdin", cfg.RemoteName)
-					},
-					payload,
-					func() {
-						st.BlobBatch = max(MinBlobBatch, st.BlobBatch/2)
-					},
-					false,
-				)
-				if err != nil {
-					return st, err
-				}
-				idx += batchSize
-				st.BlobsFetched += batchSize
-				st.BlobBatch = min(MaxBlobBatch, st.BlobBatch*2)
-				_ = st.Save(statePath)
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return st, firstErr
 			}
 		}
 		st.Phase = PhaseDone
