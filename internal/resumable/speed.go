@@ -7,21 +7,27 @@ import (
 	"time"
 )
 
-var speedRe = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB)/s`)
+var (
+	speedRe = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB)/s`)
+	bytesRe = regexp.MustCompile(`Receiving objects:[^|\r\n]*?(\d+(?:\.\d+)?)\s*(bytes|B|KiB|MiB|GiB)\s*\|`)
+)
 
-type activeSpeed struct {
-	bps       float64
-	updatedAt time.Time
+type byteEvent struct {
+	at    time.Time
+	bytes float64
 }
 
-// SpeedStats aggregates observed git download throughput samples (bytes/sec).
+// SpeedStats aggregates observed git download throughput samples (bytes/sec)
+// for summary stats and tracks cumulative byte deltas over a sliding window
+// for accurate live throughput reporting across concurrent workers.
 type SpeedStats struct {
-	mu      sync.Mutex
-	MinBps  float64
-	MaxBps  float64
-	SumBps  float64
-	Samples int
-	active  map[string]activeSpeed
+	mu           sync.Mutex
+	MinBps       float64
+	MaxBps       float64
+	SumBps       float64
+	Samples      int
+	projectBytes map[string]float64
+	events       []byteEvent
 }
 
 // Observe parses any "<value> (B|KiB|MiB|GiB)/s" tokens from git progress output.
@@ -29,31 +35,41 @@ func (s *SpeedStats) Observe(chunk []byte) {
 	s.ObserveProject("", chunk)
 }
 
-// ObserveProject parses throughput samples and records the latest speed for
-// project so callers can sum live concurrent download throughput.
+func unitMultiplier(unit string) float64 {
+	switch unit {
+	case "bytes", "B":
+		return 1
+	case "KiB":
+		return 1024
+	case "MiB":
+		return 1024 * 1024
+	case "GiB":
+		return 1024 * 1024 * 1024
+	default:
+		return 0
+	}
+}
+
+// ObserveProject parses throughput samples for summary telemetry and tracks
+// cumulative "Receiving objects: ... <N> <unit> |" byte deltas per project.
 func (s *SpeedStats) ObserveProject(project string, chunk []byte) {
-	matches := speedRe.FindAllSubmatch(chunk, -1)
-	if len(matches) == 0 {
+	speedMatches := speedRe.FindAllSubmatch(chunk, -1)
+	byteMatches := bytesRe.FindAllSubmatch(chunk, -1)
+	if len(speedMatches) == 0 && len(byteMatches) == 0 {
 		return
 	}
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, m := range matches {
+
+	for _, m := range speedMatches {
 		val, err := strconv.ParseFloat(string(m[1]), 64)
 		if err != nil || val <= 0 {
 			continue
 		}
-		var mult float64
-		switch string(m[2]) {
-		case "B":
-			mult = 1
-		case "KiB":
-			mult = 1024
-		case "MiB":
-			mult = 1024 * 1024
-		case "GiB":
-			mult = 1024 * 1024 * 1024
+		mult := unitMultiplier(string(m[2]))
+		if mult == 0 {
+			continue
 		}
 		bps := val * mult
 		if s.Samples == 0 || bps < s.MinBps {
@@ -64,43 +80,86 @@ func (s *SpeedStats) ObserveProject(project string, chunk []byte) {
 		}
 		s.SumBps += bps
 		s.Samples++
-		if project != "" {
-			if s.active == nil {
-				s.active = make(map[string]activeSpeed)
+	}
+
+	if project != "" && len(byteMatches) > 0 {
+		if s.projectBytes == nil {
+			s.projectBytes = make(map[string]float64)
+		}
+		for _, m := range byteMatches {
+			val, err := strconv.ParseFloat(string(m[1]), 64)
+			if err != nil || val < 0 {
+				continue
 			}
-			s.active[project] = activeSpeed{bps: bps, updatedAt: now}
+			mult := unitMultiplier(string(m[2]))
+			if mult == 0 {
+				continue
+			}
+			cur := val * mult
+			prev, seen := s.projectBytes[project]
+			var delta float64
+			if !seen || cur < prev {
+				// First sample or counter reset for a new fetch phase/retry.
+				delta = cur
+			} else {
+				delta = cur - prev
+			}
+			s.projectBytes[project] = cur
+			if delta > 0 {
+				s.events = append(s.events, byteEvent{at: now, bytes: delta})
+			}
 		}
 	}
 }
 
-// ClearProject removes a project's live speed entry once its fetch finishes.
+// ClearProject drops the cumulative byte baseline for a finished project.
+// Existing byte events remain in the sliding window until they expire so the
+// live rate decays smoothly instead of snapping to zero.
 func (s *SpeedStats) ClearProject(project string) {
 	if project == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.active, project)
+	delete(s.projectBytes, project)
 }
 
-// ActiveBps returns the summed latest throughput (bytes/sec) across all
-// projects whose most recent sample is no older than maxAge.
-func (s *SpeedStats) ActiveBps(maxAge time.Duration) float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.active) == 0 {
-		return 0
+// ActiveBps returns the aggregate download rate (bytes/sec) computed from
+// cumulative byte deltas observed within the trailing window.
+func (s *SpeedStats) ActiveBps(window time.Duration) float64 {
+	if window <= 0 {
+		window = 3 * time.Second
 	}
 	now := time.Now()
-	var total float64
-	for proj, sample := range s.active {
-		if maxAge > 0 && now.Sub(sample.updatedAt) > maxAge {
-			delete(s.active, proj)
-			continue
-		}
-		total += sample.bps
+	cutoff := now.Add(-window)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	keep := 0
+	for keep < len(s.events) && s.events[keep].at.Before(cutoff) {
+		keep++
 	}
-	return total
+	if keep > 0 {
+		copy(s.events, s.events[keep:])
+		s.events = s.events[:len(s.events)-keep]
+	}
+	if len(s.events) == 0 {
+		return 0
+	}
+	var total float64
+	for _, ev := range s.events {
+		total += ev.bytes
+	}
+	// Smooth over the sliding window, clamped at >= 1s to avoid initial spikes.
+	span := now.Sub(s.events[0].at).Seconds()
+	if span < 1.0 {
+		span = 1.0
+	}
+	if span > window.Seconds() {
+		span = window.Seconds()
+	}
+	return total / span
 }
 
 // SpeedSnapshot is a lock-free copy of aggregated throughput statistics.

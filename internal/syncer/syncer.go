@@ -100,7 +100,7 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 
 	bar := ui.NewBar(opts.LogWriter, len(m.Projects), !opts.Quiet && !opts.NoProgress)
 	bar.SetSpeedProvider(func() float64 {
-		return speedStats.ActiveBps(5 * time.Second)
+		return speedStats.ActiveBps(3 * time.Second)
 	})
 	bar.Start()
 	defer bar.Close()
