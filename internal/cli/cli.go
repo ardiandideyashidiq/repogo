@@ -241,12 +241,12 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 }
 
 func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	defaultJobs := max(runtime.NumCPU(), 1)
+	defaultJobs := min(max(runtime.NumCPU(), 1), 24)
 
 	fsFlags := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 
-	jobs := fsFlags.Int("j", defaultJobs, "number of concurrent projects to sync")
+	jobs := fsFlags.Int("j", defaultJobs, "number of concurrent projects to sync (default: min(nproc, 24))")
 	depth := fsFlags.Int("depth", 1, "shallow depth (default: 1; -depth 1 is ignored)")
 	unshallow := fsFlags.Bool("unshallow", false, "fetch full history (unshallow existing shallow repos)")
 	var force bool
