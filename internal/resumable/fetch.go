@@ -44,7 +44,6 @@ type Config struct {
 	RefSpecs     []string
 	Depth        int  // 0 = full history
 	UseFilter    bool // true = --filter=blob:none during init/history
-	WantBlobless bool // true = skip Phase 3 blob download
 	Tags         bool
 	Force        bool
 	Prune        bool
@@ -55,7 +54,6 @@ type Config struct {
 	LogWriter    io.Writer
 	Runner       Runner
 	StreamRunner StreamRunner
-	SpeedStats   *SpeedStats
 	OnRetry      func()
 }
 
@@ -97,7 +95,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				st.Phase = PhaseHistory
 			}
 		} else if st.Phase == PhaseHistory && cfg.Depth > 0 && st.CurrentDepth >= cfg.Depth {
-			if cfg.WantBlobless || !st.UseFilter {
+			if !st.UseFilter {
 				st.Phase = PhaseDone
 			} else {
 				st.Phase = PhaseBlobs
@@ -120,19 +118,14 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		}
 	}
 	var progressCb func([]byte)
-	if (cfg.Verbose && !cfg.Quiet) || cfg.SpeedStats != nil {
+	if cfg.Verbose && !cfg.Quiet {
 		progressCb = func(chunk []byte) {
-			if cfg.SpeedStats != nil {
-				cfg.SpeedStats.Observe(chunk)
-			}
-			if cfg.Verbose && !cfg.Quiet {
-				_, _ = cfg.LogWriter.Write(chunk)
-			}
+			_, _ = cfg.LogWriter.Write(chunk)
 		}
 	}
 
-	vlogf("state=%s objdir=%s depth_target=%d filter=%t blobless=%t stall=%s retries=%d",
-		statePath, cfg.ObjDir, st.DepthTarget, st.UseFilter, cfg.WantBlobless, cfg.StallTimeout, cfg.MaxRetries)
+	vlogf("state=%s objdir=%s depth_target=%d filter=%t stall=%s retries=%d",
+		statePath, cfg.ObjDir, st.DepthTarget, st.UseFilter, cfg.StallTimeout, cfg.MaxRetries)
 
 	// Configure partial-clone promisor settings when using --filter=blob:none.
 	if st.UseFilter && cfg.Runner == nil {
@@ -274,7 +267,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 		captureTargetOID(ctx, execFn, env, st)
 		vlogf("captured TargetOID=%s", st.TargetOID)
 		if st.DepthTarget == 1 {
-			if cfg.WantBlobless || !st.UseFilter {
+			if !st.UseFilter {
 				st.Phase = PhaseDone
 			} else {
 				st.Phase = PhaseBlobs
@@ -334,7 +327,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 				break
 			}
 		}
-		if cfg.WantBlobless || !st.UseFilter {
+		if !st.UseFilter {
 			st.Phase = PhaseDone
 		} else {
 			st.Phase = PhaseBlobs

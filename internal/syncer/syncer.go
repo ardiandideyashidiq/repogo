@@ -30,7 +30,6 @@ type Options struct {
 	Prune        bool
 	GitLFS       bool
 	UseFilter    bool
-	WantBlobless bool
 	StallTimeout time.Duration
 	MaxRetries   int
 	Quiet        bool
@@ -57,10 +56,6 @@ type Summary struct {
 	StartedAt     time.Time
 	FinishedAt    time.Time
 	Elapsed       time.Duration
-	MinSpeedBps   float64
-	MaxSpeedBps   float64
-	AvgSpeedBps   float64
-	SpeedSamples  int
 	Results       []ProjectResult
 }
 
@@ -96,7 +91,6 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 	sem := make(chan struct{}, opts.Jobs)
 	var wg sync.WaitGroup
 	var doneCount, activeCount, failedCount, retriesCount atomic.Int64
-	var speedStats resumable.SpeedStats
 
 	bar := ui.NewBar(opts.LogWriter, len(m.Projects), !opts.Quiet && !opts.NoProgress)
 	bar.Start()
@@ -141,7 +135,7 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			skipped, drops, err := syncOne(ctx, opts.TopDir, p, opts, bar, &speedStats, onRetry)
+			skipped, drops, err := syncOne(ctx, opts.TopDir, p, opts, bar, onRetry)
 			summary.Results[idx] = ProjectResult{
 				Project:       p,
 				Skipped:       skipped,
@@ -161,13 +155,6 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 
 	summary.FinishedAt = time.Now()
 	summary.Elapsed = summary.FinishedAt.Sub(summary.StartedAt)
-	snap := speedStats.Snapshot()
-	summary.SpeedSamples = snap.Samples
-	if snap.Samples > 0 {
-		summary.MinSpeedBps = snap.MinBps
-		summary.MaxSpeedBps = snap.MaxBps
-		summary.AvgSpeedBps = snap.SumBps / float64(snap.Samples)
-	}
 
 	for _, r := range summary.Results {
 		summary.DropsSurvived += r.DropsSurvived
@@ -193,12 +180,11 @@ type syncedMarker struct {
 	RemoteURL string `json:"remote_url"`
 	Revision  string `json:"revision"`
 	Depth     int    `json:"depth"` // 0 = full history
-	Blobless  bool   `json:"blobless"`
 	GitLFS    bool   `json:"git_lfs,omitempty"`
 	TargetOID string `json:"target_oid,omitempty"`
 }
 
-func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantBlobless, wantGitLFS bool) bool {
+func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantGitLFS bool) bool {
 	// Never skip if an incomplete resumable state exists.
 	if _, err := os.Stat(filepath.Join(gitDir, resumable.StateFilename)); err == nil {
 		return false
@@ -217,10 +203,6 @@ func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantBlobless,
 	// Full history (0) satisfies any depth request.
 	depthOK := m.Depth == 0 || (wantDepth > 0 && m.Depth >= wantDepth)
 	if !depthOK {
-		return false
-	}
-	// If the caller wants blobs now, do not skip a blobless sync.
-	if m.Blobless && !wantBlobless {
 		return false
 	}
 	// If Git LFS is requested now, do not skip a project synced without LFS.
@@ -259,7 +241,6 @@ func syncOne(
 	p manifest.Project,
 	opts Options,
 	logW io.Writer,
-	speedStats *resumable.SpeedStats,
 	onRetry func(),
 ) (bool, int, error) {
 	start := time.Now()
@@ -287,7 +268,7 @@ func syncOne(
 
 	// Fast-skip already completed projects with zero network requests so
 	// resuming at e.g. 90% jumps instantly to the remaining 10%.
-	if !opts.Force && canFastSkip(gitDir, p, depth, opts.WantBlobless, opts.GitLFS) {
+	if !opts.Force && canFastSkip(gitDir, p, depth, opts.GitLFS) {
 		vlogf("fast-skip: already synced (use -force to re-sync)")
 		return true, 0, nil
 	}
@@ -335,7 +316,6 @@ func syncOne(
 		RefSpecs:     refspecs,
 		Depth:        depth,
 		UseFilter:    useFilter,
-		WantBlobless: opts.WantBlobless,
 		Force:        true,
 		Prune:        opts.Prune,
 		StallTimeout: opts.StallTimeout,
@@ -343,7 +323,6 @@ func syncOne(
 		Quiet:        opts.Quiet,
 		Verbose:      opts.Verbose,
 		LogWriter:    logW,
-		SpeedStats:   speedStats,
 		OnRetry:      onRetry,
 	})
 	drops := 0
@@ -424,7 +403,6 @@ func syncOne(
 		RemoteURL: p.RemoteURL,
 		Revision:  p.Revision,
 		Depth:     depth,
-		Blobless:  opts.WantBlobless,
 		GitLFS:    opts.GitLFS,
 		TargetOID: targetOID,
 	})

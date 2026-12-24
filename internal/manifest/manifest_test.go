@@ -233,12 +233,12 @@ func TestDefaultGroupsFiltersMipsDarwinAndNotDefault(t *testing.T) {
 		t.Fatalf("expected only prebuilts/darwin for Groups=darwin, got %+v", mDarwin.Projects)
 	}
 
-	// IncludeNotDefault behaves like all.
-	mAll, err := ParseFileWithOptions(manifestPath, ParseOptions{IncludeNotDefault: true})
+	// Groups="all" includes every project.
+	mAll, err := ParseFileWithOptions(manifestPath, ParseOptions{Groups: "all"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(mAll.Projects) != 5 {
-		t.Fatalf("expected all 5 projects with IncludeNotDefault=true, got %d", len(mAll.Projects))
+		t.Fatalf("expected all 5 projects with Groups=all, got %d", len(mAll.Projects))
 	}
 }

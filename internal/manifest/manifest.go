@@ -72,11 +72,8 @@ type ParseOptions struct {
 	ManifestURL string
 	// Groups is a comma-separated git-repo group filter (e.g.
 	// "default,-mips,-darwin,-notdefault" or "all"). When empty, DefaultGroups
-	// is used unless IncludeNotDefault is true.
+	// is used.
 	Groups string
-	// IncludeNotDefault includes projects tagged with groups="notdefault"
-	// (equivalent to Groups: "all" when Groups is empty).
-	IncludeNotDefault bool
 	// LocalManifestsDir points to .repo/local_manifests. If set and present,
 	// all *.xml files in it are loaded in sorted order after the main manifest
 	// (matching git-repo's local_manifests behavior).
@@ -241,11 +238,7 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 
 	groupSpec := strings.TrimSpace(opts.Groups)
 	if groupSpec == "" {
-		if opts.IncludeNotDefault {
-			groupSpec = "all"
-		} else {
-			groupSpec = DefaultGroups
-		}
+		groupSpec = DefaultGroups
 	}
 
 	for _, rp := range rawProjects {

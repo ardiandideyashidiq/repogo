@@ -160,20 +160,3 @@ func TestFetchRetriesFallsBackAndPreservesTargetOID(t *testing.T) {
 		t.Fatalf("state file must not be written to shared objDir")
 	}
 }
-
-func TestSpeedStatsObserve(t *testing.T) {
-	var ss SpeedStats
-	ss.Observe([]byte("Receiving objects: 50% (100/200), 1.50 MiB | 512.00 KiB/s\n"))
-	ss.Observe([]byte("Receiving objects: 100% (200/200), 3.00 MiB | 2.00 MiB/s, done.\n"))
-
-	snap := ss.Snapshot()
-	if snap.Samples != 2 {
-		t.Fatalf("expected 2 speed samples, got %d", snap.Samples)
-	}
-	if snap.MinBps != 512*1024 {
-		t.Fatalf("unexpected MinBps: %v", snap.MinBps)
-	}
-	if snap.MaxBps != 2*1024*1024 {
-		t.Fatalf("unexpected MaxBps: %v", snap.MaxBps)
-	}
-}

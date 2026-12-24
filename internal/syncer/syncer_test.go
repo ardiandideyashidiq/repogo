@@ -102,13 +102,13 @@ func TestSyncEndToEndLocalRepoAndAlternates(t *testing.T) {
 	if _, err := os.Stat(markerPath); err != nil {
 		t.Fatalf("expected synced marker at %s: %v", markerPath, err)
 	}
-	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false, false) {
+	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false) {
 		t.Fatalf("expected canFastSkip=true for completed project")
 	}
-	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 0, false, false) {
+	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 0, false) {
 		t.Fatalf("expected canFastSkip=false when unshallow (depth=0) requested")
 	}
-	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false, true) {
+	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, true) {
 		t.Fatalf("expected canFastSkip=false when git-lfs requested on non-LFS synced project")
 	}
 
@@ -230,7 +230,7 @@ func TestSyncEndToEndGitLFS(t *testing.T) {
 	if string(gotWithLFS) != payload {
 		t.Fatalf("LFS payload mismatch: got len=%d, want len=%d", len(gotWithLFS), len(payload))
 	}
-	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false, true) {
+	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, true) {
 		t.Fatalf("expected canFastSkip=true after LFS sync")
 	}
 }

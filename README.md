@@ -90,7 +90,6 @@ repogo version
 | `sync` | `-git-lfs` | `true` *(or from `init`)* | Enable/override Git LFS object pulls (`-git-lfs=false` to disable) |
 | `sync` | `-retries` | `0` | Max transient retries per step (`0` = unlimited) |
 | `sync` | `-no-filter` | `false` | Disable `--filter=blob:none` |
-| `sync` | `-blobless` | `false` | Skip Phase 3 blob fetch |
 | `sync` | `-q` / `-v` | `false` | Quiet / verbose output |
 
 ## Development

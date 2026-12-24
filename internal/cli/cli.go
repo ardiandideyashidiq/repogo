@@ -263,8 +263,6 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout (0 = disabled)")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
-	wantBlobless := fsFlags.Bool("blobless", false, "skip Phase 3 blob fetch (keep partial blobless clone)")
-	includeNotDefault := fsFlags.Bool("all-groups", false, "include projects with groups=notdefault")
 	noProgress := fsFlags.Bool("no-progress", false, "disable sticky ANSI bottom progress bar")
 	quiet := fsFlags.Bool("q", false, "quiet output")
 	verbose := fsFlags.Bool("v", false, "verbose output")
@@ -323,8 +321,6 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	effectiveGroups := metaGroups
 	if groupsFlagSet {
 		effectiveGroups = groups
-	} else if *includeNotDefault {
-		effectiveGroups = "all"
 	} else if effectiveGroups == "" {
 		effectiveGroups = manifest.DefaultGroups
 	}
@@ -347,7 +343,6 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	m, err := manifest.ParseFileWithOptions(manifestPath, manifest.ParseOptions{
 		ManifestURL:       manifestURL,
 		Groups:            effectiveGroups,
-		IncludeNotDefault: *includeNotDefault,
 		LocalManifestsDir: localManifestsDir,
 	})
 	if err != nil {
@@ -363,7 +358,6 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Prune:        *prune,
 		GitLFS:       effectiveGitLFS,
 		UseFilter:    !*noFilter,
-		WantBlobless: *wantBlobless,
 		StallTimeout: *stall,
 		MaxRetries:   *retries,
 		Quiet:        *quiet,
@@ -379,15 +373,6 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		_, _ = fmt.Fprintf(stdout, "  Started  : %s\n", summary.StartedAt.Format("2006-01-02 15:04:05"))
 		_, _ = fmt.Fprintf(stdout, "  Finished : %s\n", summary.FinishedAt.Format("2006-01-02 15:04:05"))
 		_, _ = fmt.Fprintf(stdout, "  Elapsed  : %s\n", summary.Elapsed.Round(time.Millisecond))
-		if summary.SpeedSamples > 0 {
-			_, _ = fmt.Fprintf(stdout, "  Speed    : min %s | avg %s | max %s (%d samples)\n",
-				formatSpeed(summary.MinSpeedBps),
-				formatSpeed(summary.AvgSpeedBps),
-				formatSpeed(summary.MaxSpeedBps),
-				summary.SpeedSamples)
-		} else {
-			_, _ = fmt.Fprintln(stdout, "  Speed    : n/a")
-		}
 		if summary.Failed > 0 {
 			_, _ = fmt.Fprintln(stderr, "Failed projects:")
 			for _, r := range summary.Results {
@@ -398,19 +383,6 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		}
 	}
 	return err
-}
-
-func formatSpeed(bps float64) string {
-	switch {
-	case bps >= 1024*1024*1024:
-		return fmt.Sprintf("%.2f GiB/s", bps/(1024*1024*1024))
-	case bps >= 1024*1024:
-		return fmt.Sprintf("%.2f MiB/s", bps/(1024*1024))
-	case bps >= 1024:
-		return fmt.Sprintf("%.1f KiB/s", bps/1024)
-	default:
-		return fmt.Sprintf("%.0f B/s", bps)
-	}
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) error {
