@@ -102,11 +102,14 @@ func TestSyncEndToEndLocalRepoAndAlternates(t *testing.T) {
 	if _, err := os.Stat(markerPath); err != nil {
 		t.Fatalf("expected synced marker at %s: %v", markerPath, err)
 	}
-	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false) {
+	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false, false) {
 		t.Fatalf("expected canFastSkip=true for completed project")
 	}
-	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 0, false) {
+	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 0, false, false) {
 		t.Fatalf("expected canFastSkip=false when unshallow (depth=0) requested")
+	}
+	if canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false, true) {
+		t.Fatalf("expected canFastSkip=false when git-lfs requested on non-LFS synced project")
 	}
 
 	// Unshallow fetches full history (all 3 commits).
@@ -139,6 +142,114 @@ func TestSyncEndToEndLocalRepoAndAlternates(t *testing.T) {
 	if err != nil || !strings.HasSuffix(linkTarget, "hello.txt") {
 		t.Fatalf("unexpected link target: %q (err=%v)", linkTarget, err)
 	}
+}
+
+func TestSyncEndToEndGitLFS(t *testing.T) {
+	if _, err := exec.LookPath("git-lfs"); err != nil {
+		t.Skip("git-lfs not installed")
+	}
+
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	bareDir := filepath.Join(tmp, "origin.git")
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+
+	runGit(t, srcDir, "init", "-b", "main")
+	runGit(t, srcDir, "config", "user.email", "test@example.com")
+	runGit(t, srcDir, "config", "user.name", "Tester")
+	runGit(t, srcDir, "lfs", "install", "--local")
+	runGit(t, srcDir, "lfs", "track", "*.bin")
+
+	payload := strings.Repeat("LFS-DATA-1234567890\n", 100)
+	if err := os.WriteFile(filepath.Join(srcDir, "blob.bin"), []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, srcDir, "add", ".gitattributes", "blob.bin")
+	runGit(t, srcDir, "commit", "-m", "add lfs blob")
+
+	runGit(t, tmp, "clone", "--bare", srcDir, bareDir)
+	// Populate bare repo's lfs/objects store from srcDir.
+	srcLFS := filepath.Join(srcDir, ".git", "lfs", "objects")
+	dstLFS := filepath.Join(bareDir, "lfs", "objects")
+	if err := copyDir(srcLFS, dstLFS); err != nil {
+		t.Fatalf("copy lfs objects: %v", err)
+	}
+
+	m := &manifest.Manifest{
+		Projects: []manifest.Project{
+			{
+				Name:       "demo/lfsproj",
+				Path:       "demo/lfsproj",
+				RemoteName: "origin",
+				RemoteURL:  "file://" + bareDir,
+				Revision:   "main",
+			},
+		},
+	}
+
+	// 1. Without --git-lfs, checkout produces a pointer file (not full payload).
+	_, err := Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		GitLFS:       false,
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Sync without LFS failed: %v", err)
+	}
+	wt := filepath.Join(wsDir, "demo", "lfsproj")
+	gotNoLFS, err := os.ReadFile(filepath.Join(wt, "blob.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(gotNoLFS), "version https://git-lfs.github.com/spec/v1") {
+		t.Fatalf("expected LFS pointer without --git-lfs, got: %q", string(gotNoLFS[:min(len(gotNoLFS), 80)]))
+	}
+
+	// 2. Re-sync with --git-lfs must NOT fast-skip and must pull the real object.
+	summary, err := Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		GitLFS:       true,
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Sync with LFS failed: %v", err)
+	}
+	if summary.Skipped != 0 || summary.Succeeded != 1 {
+		t.Fatalf("expected 1 synced (not skipped), got: %+v", summary)
+	}
+	gotWithLFS, err := os.ReadFile(filepath.Join(wt, "blob.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotWithLFS) != payload {
+		t.Fatalf("LFS payload mismatch: got len=%d, want len=%d", len(gotWithLFS), len(payload))
+	}
+	if !canFastSkip(filepath.Join(wt, ".git"), m.Projects[0], 1, false, true) {
+		t.Fatalf("expected canFastSkip=true after LFS sync")
+	}
+}
+
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		return copyFilePreserveMode(p, target)
+	})
 }
 
 func TestSafeJoinRejectsTraversal(t *testing.T) {

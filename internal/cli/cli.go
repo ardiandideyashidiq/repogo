@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -95,6 +96,7 @@ type initMeta struct {
 	Branch       string `json:"branch"`
 	URL          string `json:"url"`
 	Depth        int    `json:"depth"`
+	GitLFS       bool   `json:"git_lfs,omitempty"`
 }
 
 func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -106,6 +108,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	manifestName := fsFlags.String("m", "default.xml", "manifest XML file name")
 	depth := fsFlags.Int("depth", 1, "default shallow depth (default: 1; -depth 1 is ignored)")
 	unshallow := fsFlags.Bool("unshallow", false, "fetch full history instead of shallow depth 1")
+	gitLFS := fsFlags.Bool("git-lfs", false, "enable Git LFS support (pull LFS objects during sync)")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 
 	if err := fsFlags.Parse(args); err != nil {
@@ -211,6 +214,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Branch:       *branch,
 		URL:          *repoURL,
 		Depth:        effectiveDepth,
+		GitLFS:       *gitLFS,
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -219,7 +223,14 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err := os.WriteFile(filepath.Join(topDir, ".repo", "repogo.json"), metaBytes, 0o644); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "Initialized repogo workspace (%s @ %s)\n", *manifestName, *branch)
+	if *gitLFS {
+		if _, err := exec.LookPath("git-lfs"); err != nil {
+			_, _ = fmt.Fprintln(stderr, "repogo: warning: --git-lfs enabled, but git-lfs was not found in PATH; install git-lfs before running sync")
+		}
+		_, _ = fmt.Fprintf(stdout, "Initialized repogo workspace (%s @ %s, git-lfs enabled)\n", *manifestName, *branch)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Initialized repogo workspace (%s @ %s)\n", *manifestName, *branch)
+	}
 	return nil
 }
 
@@ -233,6 +244,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	depth := fsFlags.Int("depth", 1, "shallow depth (default: 1; -depth 1 is ignored)")
 	unshallow := fsFlags.Bool("unshallow", false, "fetch full history (unshallow existing shallow repos)")
 	force := fsFlags.Bool("force", false, "re-sync projects even if already marked complete")
+	gitLFS := fsFlags.Bool("git-lfs", false, "enable Git LFS object pulls (overrides init setting)")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
@@ -247,9 +259,13 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 
 	depthFlagSet := false
+	gitLFSFlagSet := false
 	fsFlags.Visit(func(f *flag.Flag) {
-		if f.Name == "depth" {
+		switch f.Name {
+		case "depth":
 			depthFlagSet = true
+		case "git-lfs":
+			gitLFSFlagSet = true
 		}
 	})
 	if depthFlagSet && *depth == 1 && !*unshallow && *verbose {
@@ -264,6 +280,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	manifestName := "default.xml"
 	manifestURL := ""
 	metaDepth := 1
+	metaGitLFS := false
 	if data, err := os.ReadFile(filepath.Join(topDir, ".repo", "repogo.json")); err == nil {
 		var meta initMeta
 		if json.Unmarshal(data, &meta) == nil {
@@ -272,7 +289,13 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 			manifestURL = meta.URL
 			metaDepth = meta.Depth
+			metaGitLFS = meta.GitLFS
 		}
+	}
+
+	effectiveGitLFS := metaGitLFS
+	if gitLFSFlagSet {
+		effectiveGitLFS = *gitLFS
 	}
 
 	effectiveDepth := 1
@@ -304,6 +327,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Depth:        effectiveDepth,
 		Unshallow:    *unshallow || effectiveDepth == 0,
 		Force:        *force,
+		GitLFS:       effectiveGitLFS,
 		UseFilter:    !*noFilter,
 		WantBlobless: *wantBlobless,
 		StallTimeout: *stall,

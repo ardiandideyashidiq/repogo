@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,7 @@ type Options struct {
 	Depth        int
 	Unshallow    bool
 	Force        bool
+	GitLFS       bool
 	UseFilter    bool
 	WantBlobless bool
 	StallTimeout time.Duration
@@ -83,6 +85,11 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 		summary.FinishedAt = time.Now()
 		summary.Elapsed = summary.FinishedAt.Sub(summary.StartedAt)
 		return summary, nil
+	}
+	if opts.GitLFS {
+		if _, err := exec.LookPath("git-lfs"); err != nil {
+			return nil, fmt.Errorf("git-lfs is enabled (--git-lfs) but not found in PATH: %w", err)
+		}
 	}
 
 	sem := make(chan struct{}, opts.Jobs)
@@ -186,10 +193,11 @@ type syncedMarker struct {
 	Revision  string `json:"revision"`
 	Depth     int    `json:"depth"` // 0 = full history
 	Blobless  bool   `json:"blobless"`
+	GitLFS    bool   `json:"git_lfs,omitempty"`
 	TargetOID string `json:"target_oid,omitempty"`
 }
 
-func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantBlobless bool) bool {
+func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantBlobless, wantGitLFS bool) bool {
 	// Never skip if an incomplete resumable state exists.
 	if _, err := os.Stat(filepath.Join(gitDir, resumable.StateFilename)); err == nil {
 		return false
@@ -212,6 +220,10 @@ func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantBlobless 
 	}
 	// If the caller wants blobs now, do not skip a blobless sync.
 	if m.Blobless && !wantBlobless {
+		return false
+	}
+	// If Git LFS is requested now, do not skip a project synced without LFS.
+	if wantGitLFS && !m.GitLFS {
 		return false
 	}
 	return true
@@ -274,7 +286,7 @@ func syncOne(
 
 	// Fast-skip already completed projects with zero network requests so
 	// resuming at e.g. 90% jumps instantly to the remaining 10%.
-	if !opts.Force && canFastSkip(gitDir, p, depth, opts.WantBlobless) {
+	if !opts.Force && canFastSkip(gitDir, p, depth, opts.WantBlobless, opts.GitLFS) {
 		vlogf("fast-skip: already synced (use -force to re-sync)")
 		return true, 0, nil
 	}
@@ -360,6 +372,7 @@ func syncOne(
 		"GIT_WORK_TREE="+worktree,
 		"GIT_OBJECT_DIRECTORY="+sharedObjects,
 		"GIT_NO_LAZY_FETCH=1",
+		"GIT_LFS_SKIP_SMUDGE=1",
 	)
 	var checkoutProgress func([]byte)
 	if opts.Verbose && !opts.Quiet {
@@ -389,6 +402,14 @@ func syncOne(
 		return false, drops, fmt.Errorf("checkout %s (%s): %s", p.Path, checkoutTarget, detail)
 	}
 
+	if opts.GitLFS {
+		lfsDrops, err := pullLFS(ctx, worktree, gitDir, sharedObjects, p, opts, logW, onRetry, vlogf)
+		drops += lfsDrops
+		if err != nil {
+			return false, drops, err
+		}
+	}
+
 	if err := applyLinksAndCopies(topDir, worktree, p); err != nil {
 		return false, drops, err
 	}
@@ -401,6 +422,7 @@ func syncOne(
 		Revision:  p.Revision,
 		Depth:     depth,
 		Blobless:  opts.WantBlobless,
+		GitLFS:    opts.GitLFS,
 		TargetOID: targetOID,
 	})
 	vlogf("sync done in %s (drops=%d)", time.Since(start).Round(time.Millisecond), drops)
@@ -578,6 +600,101 @@ func copyFilePreserveMode(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+func envWithoutKey(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func pullLFS(
+	ctx context.Context,
+	worktree, gitDir, sharedObjects string,
+	p manifest.Project,
+	opts Options,
+	logW io.Writer,
+	onRetry func(),
+	vlogf func(string, ...any),
+) (int, error) {
+	lfsEnv := append(envWithoutKey(os.Environ(), "GIT_LFS_SKIP_SMUDGE"),
+		"GIT_DIR="+gitDir,
+		"GIT_WORK_TREE="+worktree,
+		"GIT_OBJECT_DIRECTORY="+sharedObjects,
+	)
+
+	// Fast local check: skip network pull if the project has no LFS-tracked files.
+	lsRes, lsErr := gitexec.RunWithWatchdog(ctx, []string{"lfs", "ls-files", "--name-only"}, gitexec.Options{
+		Dir:          worktree,
+		Env:          lfsEnv,
+		StallTimeout: 30 * time.Second,
+	})
+	if lsErr != nil || lsRes.ExitCode != 0 {
+		detail := lsRes.Output
+		if detail == "" && lsErr != nil {
+			detail = lsErr.Error()
+		}
+		return 0, fmt.Errorf("git lfs ls-files %s: %s", p.Path, detail)
+	}
+	if strings.TrimSpace(lsRes.Output) == "" {
+		vlogf("git-lfs: no LFS files, skipping pull")
+		return 0, nil
+	}
+
+	vlogf("git-lfs: pulling LFS objects from %s", p.RemoteName)
+	backoff := resumable.InitialBackoff
+	drops := 0
+	for {
+		stopHeartbeat := startHeartbeat(ctx, 10*time.Second, func(elapsed time.Duration) {
+			if !opts.Quiet {
+				_, _ = fmt.Fprintf(logW, "[%s] still pulling LFS objects... (%s elapsed)\n", p.Path, elapsed.Round(time.Second))
+			}
+		})
+		res, err := gitexec.RunWithWatchdog(ctx, []string{"lfs", "pull", p.RemoteName}, gitexec.Options{
+			Dir:          worktree,
+			Env:          lfsEnv,
+			StallTimeout: opts.StallTimeout,
+		})
+		stopHeartbeat()
+		if err == nil && res.ExitCode == 0 {
+			vlogf("git-lfs: pull complete (retries=%d)", drops)
+			return drops, nil
+		}
+		if ctx.Err() != nil {
+			return drops, ctx.Err()
+		}
+		detail := res.Output
+		if res.Stalled {
+			detail = "timed out waiting for git lfs pull"
+		} else if detail == "" && err != nil {
+			detail = err.Error()
+		}
+		if !res.Stalled && resumable.Classify(res.Output, res.ExitCode) == resumable.KindFatal {
+			return drops, fmt.Errorf("git lfs pull %s: %s", p.Path, detail)
+		}
+		drops++
+		if opts.MaxRetries > 0 && drops > opts.MaxRetries {
+			return drops - 1, fmt.Errorf("git lfs pull %s failed after %d retries: %s", p.Path, opts.MaxRetries, detail)
+		}
+		if onRetry != nil {
+			onRetry()
+		}
+		if !opts.Quiet {
+			_, _ = fmt.Fprintf(logW, "[%s] git-lfs pull interrupted, retrying in %s (retry %d): %s\n",
+				p.Path, backoff.Round(time.Millisecond), drops, detail)
+		}
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return drops, ctx.Err()
+		}
+		backoff = resumable.NextBackoff(backoff)
+	}
 }
 
 // startHeartbeat periodically calls onTick with elapsed time until the

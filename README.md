@@ -77,10 +77,12 @@ repogo version
 | `init` | `-m` | `default.xml` | Manifest XML filename |
 | `init` | `-depth` | `1` | Shallow depth (`-depth 1` is default & ignored) |
 | `init` | `-unshallow` | `false` | Fetch full history instead of shallow depth `1` |
+| `init` | `-git-lfs` | `false` | Enable Git LFS support (pull LFS objects during `sync`) |
 | `init` / `sync` | `-stall-timeout` | `45s` | Inactivity timeout before terminating a stalled `git` process |
 | `sync` | `-j` | `min(GOMAXPROCS, 4)` | Concurrent project workers |
 | `sync` | `-depth` | `1` | Shallow depth (`-depth 1` is default & ignored) |
 | `sync` | `-unshallow` | `false` | Fetch full history (unshallow existing shallow repos) |
+| `sync` | `-git-lfs` | *(from `init`)* | Enable/override Git LFS object pulls (`-git-lfs=false` to disable) |
 | `sync` | `-retries` | `0` | Max transient retries per step (`0` = unlimited) |
 | `sync` | `-no-filter` | `false` | Disable `--filter=blob:none` |
 | `sync` | `-blobless` | `false` | Skip Phase 3 blob fetch |
