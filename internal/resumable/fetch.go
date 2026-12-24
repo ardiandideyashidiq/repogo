@@ -120,7 +120,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 	if (cfg.Verbose && !cfg.Quiet) || cfg.SpeedStats != nil {
 		progressCb = func(chunk []byte) {
 			if cfg.SpeedStats != nil {
-				cfg.SpeedStats.Observe(chunk)
+				cfg.SpeedStats.ObserveProject(cfg.ProjectName, chunk)
 			}
 			if cfg.Verbose && !cfg.Quiet {
 				_, _ = cfg.LogWriter.Write(chunk)

@@ -43,6 +43,23 @@ func TestFormatBar(t *testing.T) {
 	if len([]rune(narrow)) > 30 {
 		t.Fatalf("expected bar truncated to 30 cols, got %d: %q", len([]rune(narrow)), narrow)
 	}
+
+	withSpeed := FormatBarWithSpeed(50, 100, 4, 0, 0, 50*time.Second, 14.25*1024*1024, 120)
+	if !strings.Contains(withSpeed, "14.25 MiB/s") {
+		t.Fatalf("expected speed in bar, got %q", withSpeed)
+	}
+	if !strings.Contains(withSpeed, "00:50 ETA 00:50") {
+		t.Fatalf("missing elapsed/ETA with speed: %q", withSpeed)
+	}
+	if got := formatSpeed(512); got != "512 B/s" {
+		t.Fatalf("formatSpeed(512) = %q", got)
+	}
+	if got := formatSpeed(2048); got != "2.0 KiB/s" {
+		t.Fatalf("formatSpeed(2048) = %q", got)
+	}
+	if got := formatSpeed(2 * 1024 * 1024 * 1024); got != "2.00 GiB/s" {
+		t.Fatalf("formatSpeed(2GiB) = %q", got)
+	}
 }
 
 func TestBarConcurrentWritesSafe(t *testing.T) {
