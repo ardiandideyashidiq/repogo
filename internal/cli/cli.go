@@ -96,6 +96,7 @@ type initMeta struct {
 	Branch       string `json:"branch"`
 	URL          string `json:"url"`
 	Depth        int    `json:"depth"`
+	Groups       string `json:"groups,omitempty"`
 	GitLFS       bool   `json:"git_lfs,omitempty"`
 }
 
@@ -108,7 +109,11 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	manifestName := fsFlags.String("m", "default.xml", "manifest XML file name")
 	depth := fsFlags.Int("depth", 1, "default shallow depth (default: 1; -depth 1 is ignored)")
 	unshallow := fsFlags.Bool("unshallow", false, "fetch full history instead of shallow depth 1")
+	var groups string
+	fsFlags.StringVar(&groups, "g", manifest.DefaultGroups, "manifest groups filter (comma-separated, e.g. default,-mips,-darwin,-notdefault)")
+	fsFlags.StringVar(&groups, "groups", manifest.DefaultGroups, "manifest groups filter (alias for -g)")
 	gitLFS := fsFlags.Bool("git-lfs", false, "enable Git LFS support (pull LFS objects during sync)")
+	_ = fsFlags.Bool("no-repo-verify", false, "no-op for compatibility with git-repo")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 
 	if err := fsFlags.Parse(args); err != nil {
@@ -214,6 +219,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Branch:       *branch,
 		URL:          *repoURL,
 		Depth:        effectiveDepth,
+		Groups:       groups,
 		GitLFS:       *gitLFS,
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
@@ -235,7 +241,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 }
 
 func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	defaultJobs := min(max(runtime.GOMAXPROCS(0), 1), 4)
+	defaultJobs := max(runtime.NumCPU(), 1)
 
 	fsFlags := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
@@ -243,7 +249,13 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	jobs := fsFlags.Int("j", defaultJobs, "number of concurrent projects to sync")
 	depth := fsFlags.Int("depth", 1, "shallow depth (default: 1; -depth 1 is ignored)")
 	unshallow := fsFlags.Bool("unshallow", false, "fetch full history (unshallow existing shallow repos)")
-	force := fsFlags.Bool("force", false, "re-sync projects even if already marked complete")
+	var force bool
+	fsFlags.BoolVar(&force, "force", false, "re-sync projects even if already marked complete")
+	fsFlags.BoolVar(&force, "force-sync", false, "re-sync projects even if already marked complete (alias for -force)")
+	prune := fsFlags.Bool("prune", true, "prune deleted remote-tracking refs during fetch")
+	var groups string
+	fsFlags.StringVar(&groups, "g", "", "manifest groups filter (overrides init setting)")
+	fsFlags.StringVar(&groups, "groups", "", "manifest groups filter (alias for -g)")
 	gitLFS := fsFlags.Bool("git-lfs", false, "enable Git LFS object pulls (overrides init setting)")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
@@ -260,12 +272,15 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 
 	depthFlagSet := false
 	gitLFSFlagSet := false
+	groupsFlagSet := false
 	fsFlags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "depth":
 			depthFlagSet = true
 		case "git-lfs":
 			gitLFSFlagSet = true
+		case "g", "groups":
+			groupsFlagSet = true
 		}
 	})
 	if depthFlagSet && *depth == 1 && !*unshallow && *verbose {
@@ -280,6 +295,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	manifestName := "default.xml"
 	manifestURL := ""
 	metaDepth := 1
+	metaGroups := ""
 	metaGitLFS := false
 	if data, err := os.ReadFile(filepath.Join(topDir, ".repo", "repogo.json")); err == nil {
 		var meta initMeta
@@ -289,6 +305,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 			manifestURL = meta.URL
 			metaDepth = meta.Depth
+			metaGroups = meta.Groups
 			metaGitLFS = meta.GitLFS
 		}
 	}
@@ -296,6 +313,15 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	effectiveGitLFS := metaGitLFS
 	if gitLFSFlagSet {
 		effectiveGitLFS = *gitLFS
+	}
+
+	effectiveGroups := metaGroups
+	if groupsFlagSet {
+		effectiveGroups = groups
+	} else if *includeNotDefault {
+		effectiveGroups = "all"
+	} else if effectiveGroups == "" {
+		effectiveGroups = manifest.DefaultGroups
 	}
 
 	effectiveDepth := 1
@@ -314,6 +340,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	localManifestsDir := filepath.Join(topDir, ".repo", "local_manifests")
 	m, err := manifest.ParseFileWithOptions(manifestPath, manifest.ParseOptions{
 		ManifestURL:       manifestURL,
+		Groups:            effectiveGroups,
 		IncludeNotDefault: *includeNotDefault,
 		LocalManifestsDir: localManifestsDir,
 	})
@@ -326,7 +353,8 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Jobs:         *jobs,
 		Depth:        effectiveDepth,
 		Unshallow:    *unshallow || effectiveDepth == 0,
-		Force:        *force,
+		Force:        force,
+		Prune:        *prune,
 		GitLFS:       effectiveGitLFS,
 		UseFilter:    !*noFilter,
 		WantBlobless: *wantBlobless,

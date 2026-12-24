@@ -27,6 +27,7 @@ type Options struct {
 	Depth        int
 	Unshallow    bool
 	Force        bool
+	Prune        bool
 	GitLFS       bool
 	UseFilter    bool
 	WantBlobless bool
@@ -335,6 +336,8 @@ func syncOne(
 		Depth:        depth,
 		UseFilter:    useFilter,
 		WantBlobless: opts.WantBlobless,
+		Force:        true,
+		Prune:        opts.Prune,
 		StallTimeout: opts.StallTimeout,
 		MaxRetries:   opts.MaxRetries,
 		Quiet:        opts.Quiet,

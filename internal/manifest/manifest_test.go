@@ -197,3 +197,48 @@ func TestParseFileLoadsLocalManifestsInSortedOrder(t *testing.T) {
 		t.Fatalf("unexpected kernel project: %+v", kern)
 	}
 }
+
+func TestDefaultGroupsFiltersMipsDarwinAndNotDefault(t *testing.T) {
+	dir := t.TempDir()
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="origin" fetch="https://example.com" revision="main" />
+  <default remote="origin" revision="main" />
+  <project path="core/app" name="core/app" />
+  <project path="prebuilts/linux" name="prebuilts/linux" groups="pdk,linux" />
+  <project path="prebuilts/mips" name="prebuilts/mips" groups="pdk,mips" />
+  <project path="prebuilts/darwin" name="prebuilts/darwin" groups="pdk,darwin" />
+  <project path="extras/opt" name="extras/opt" groups="notdefault,pdk" />
+</manifest>`
+	manifestPath := filepath.Join(dir, "default.xml")
+	if err := os.WriteFile(manifestPath, []byte(xml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default filter: skips mips, darwin, and notdefault.
+	m, err := ParseFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Projects) != 2 {
+		t.Fatalf("expected 2 projects with DefaultGroups, got %d: %+v", len(m.Projects), m.Projects)
+	}
+
+	// Explicit custom group filter.
+	mDarwin, err := ParseFileWithOptions(manifestPath, ParseOptions{Groups: "darwin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mDarwin.Projects) != 1 || mDarwin.Projects[0].Path != "prebuilts/darwin" {
+		t.Fatalf("expected only prebuilts/darwin for Groups=darwin, got %+v", mDarwin.Projects)
+	}
+
+	// IncludeNotDefault behaves like all.
+	mAll, err := ParseFileWithOptions(manifestPath, ParseOptions{IncludeNotDefault: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mAll.Projects) != 5 {
+		t.Fatalf("expected all 5 projects with IncludeNotDefault=true, got %d", len(mAll.Projects))
+	}
+}

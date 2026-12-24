@@ -61,12 +61,21 @@ type Manifest struct {
 	Projects []Project
 }
 
+// DefaultGroups matches git-repo's common Linux ROM sync filter, skipping
+// mips, darwin (macOS), and notdefault projects by default to save space.
+const DefaultGroups = "default,-mips,-darwin,-notdefault"
+
 // ParseOptions controls manifest resolution.
 type ParseOptions struct {
 	// ManifestURL is the origin URL of the manifest repository, used to
 	// resolve relative remote fetch URLs such as fetch="..".
 	ManifestURL string
-	// IncludeNotDefault includes projects tagged with groups="notdefault".
+	// Groups is a comma-separated git-repo group filter (e.g.
+	// "default,-mips,-darwin,-notdefault" or "all"). When empty, DefaultGroups
+	// is used unless IncludeNotDefault is true.
+	Groups string
+	// IncludeNotDefault includes projects tagged with groups="notdefault"
+	// (equivalent to Groups: "all" when Groups is empty).
 	IncludeNotDefault bool
 	// LocalManifestsDir points to .repo/local_manifests. If set and present,
 	// all *.xml files in it are loaded in sorted order after the main manifest
@@ -230,11 +239,20 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 		}
 	}
 
+	groupSpec := strings.TrimSpace(opts.Groups)
+	if groupSpec == "" {
+		if opts.IncludeNotDefault {
+			groupSpec = "all"
+		} else {
+			groupSpec = DefaultGroups
+		}
+	}
+
 	for _, rp := range rawProjects {
 		if rp.Name == "" {
 			continue
 		}
-		if !opts.IncludeNotDefault && hasGroup(rp.Groups, "notdefault") {
+		if !matchesGroups(rp.Groups, groupSpec) {
 			continue
 		}
 		pPath := rp.Path
@@ -289,6 +307,51 @@ func ParseFileWithOptions(manifestPath string, opts ParseOptions) (*Manifest, er
 func hasGroup(groups, target string) bool {
 	for _, g := range strings.Split(groups, ",") {
 		if strings.TrimSpace(g) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesGroups implements git-repo style comma-separated group filtering.
+// Negative tokens (e.g. "-mips", "-darwin", "-notdefault") take precedence
+// over positive tokens. Matching git-repo semantics, any project without the
+// "notdefault" group implicitly belongs to "default".
+func matchesGroups(projectGroups, spec string) bool {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return true
+	}
+	var include, exclude []string
+	for _, raw := range strings.Split(spec, ",") {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			if name := strings.TrimSpace(tok[1:]); name != "" {
+				exclude = append(exclude, name)
+			}
+		} else {
+			include = append(include, tok)
+		}
+	}
+	for _, ex := range exclude {
+		if ex == "all" || hasGroup(projectGroups, ex) {
+			return false
+		}
+	}
+	if len(include) == 0 {
+		return true
+	}
+	for _, inc := range include {
+		if inc == "all" {
+			return true
+		}
+		if inc == "default" && !hasGroup(projectGroups, "notdefault") {
+			return true
+		}
+		if hasGroup(projectGroups, inc) {
 			return true
 		}
 	}
