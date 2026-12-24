@@ -481,7 +481,17 @@ func ensureRepoCompat(topDir, manifestName string) error {
 		}
 	}
 
-	// 2. Create a lightweight .repo/repo/repo shim if missing.
+	// 2. Symlink .repo/manifests.git -> manifests/.git so tools (including
+	// real git-repo) can read remote.origin.url from .repo/manifests.git/config.
+	manifestsGitLink := filepath.Join(repoRoot, "manifests.git")
+	wantGitTarget := filepath.Join("manifests", ".git")
+	if _, err := os.Lstat(manifestsGitLink); os.IsNotExist(err) {
+		if err := os.Symlink(wantGitTarget, manifestsGitLink); err != nil {
+			return fmt.Errorf("create manifests.git symlink: %w", err)
+		}
+	}
+
+	// 3. Create a lightweight .repo/repo/repo shim if missing.
 	shimDir := filepath.Join(repoRoot, "repo")
 	shimPath := filepath.Join(shimDir, "repo")
 	if _, err := os.Lstat(shimPath); os.IsNotExist(err) {

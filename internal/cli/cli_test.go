@@ -30,6 +30,15 @@ func TestEnsureRepoCompat(t *testing.T) {
 		t.Fatalf("manifest.xml target = %q, want manifests/default.xml", target)
 	}
 
+	// Verify .repo/manifests.git symlink target.
+	gitTarget, err := os.Readlink(filepath.Join(top, ".repo", "manifests.git"))
+	if err != nil {
+		t.Fatalf("readlink manifests.git: %v", err)
+	}
+	if gitTarget != filepath.Join("manifests", ".git") {
+		t.Fatalf("manifests.git target = %q, want manifests/.git", gitTarget)
+	}
+
 	// Verify .repo/repo/repo shim exists, is executable, and invokes repogo.
 	shimPath := filepath.Join(top, ".repo", "repo", "repo")
 	info, err := os.Stat(shimPath)
