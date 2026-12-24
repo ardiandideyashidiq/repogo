@@ -630,6 +630,7 @@ func pullLFS(
 		"GIT_DIR="+gitDir,
 		"GIT_WORK_TREE="+worktree,
 		"GIT_OBJECT_DIRECTORY="+sharedObjects,
+		"GIT_LFS_FORCE_PROGRESS=1",
 	)
 
 	// Fast local check: skip network pull if the project has no LFS-tracked files.
@@ -651,6 +652,13 @@ func pullLFS(
 	}
 
 	vlogf("git-lfs: pulling LFS objects from %s", p.RemoteName)
+	var lfsProgress func([]byte)
+	if opts.Verbose && !opts.Quiet {
+		lfsProgress = func(chunk []byte) {
+			_, _ = logW.Write(chunk)
+		}
+	}
+	lfsStallTimeout := max(opts.StallTimeout, 60*time.Second)
 	backoff := resumable.InitialBackoff
 	drops := 0
 	for {
@@ -662,7 +670,8 @@ func pullLFS(
 		res, err := gitexec.RunWithWatchdog(ctx, []string{"lfs", "pull", p.RemoteName}, gitexec.Options{
 			Dir:          worktree,
 			Env:          lfsEnv,
-			StallTimeout: opts.StallTimeout,
+			StallTimeout: lfsStallTimeout,
+			OnProgress:   lfsProgress,
 		})
 		stopHeartbeat()
 		if err == nil && res.ExitCode == 0 {
