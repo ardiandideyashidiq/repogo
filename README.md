@@ -78,7 +78,7 @@ repogo version
 | `init` | `-depth` | `1` | Shallow depth (`-depth 1` is default & ignored) |
 | `init` | `-unshallow` | `false` | Fetch full history instead of shallow depth `1` |
 | `init` | `-g` / `-groups` | `default,-mips,-darwin,-notdefault` | Comma-separated manifest groups filter |
-| `init` | `-git-lfs` | `false` | Enable Git LFS support (pull LFS objects during `sync`) |
+| `init` | `-git-lfs` | `true` | Enable Git LFS support (pull LFS objects during `sync`) |
 | `init` | `-no-repo-verify` | `false` | No-op for compatibility with `git-repo` |
 | `init` / `sync` | `-stall-timeout` | `45s` | Inactivity timeout before terminating a stalled `git` process |
 | `sync` | `-j` | `nproc` (all CPUs) | Concurrent project workers |
@@ -87,7 +87,7 @@ repogo version
 | `sync` | `-g` / `-groups` | *(from `init`)* | Override manifest groups filter (`all` includes everything) |
 | `sync` | `-prune` | `true` | Prune deleted remote-tracking refs during fetch |
 | `sync` | `-force` / `-force-sync` | `false` | Re-sync projects even if already marked complete |
-| `sync` | `-git-lfs` | *(from `init`)* | Enable/override Git LFS object pulls (`-git-lfs=false` to disable) |
+| `sync` | `-git-lfs` | `true` *(or from `init`)* | Enable/override Git LFS object pulls (`-git-lfs=false` to disable) |
 | `sync` | `-retries` | `0` | Max transient retries per step (`0` = unlimited) |
 | `sync` | `-no-filter` | `false` | Disable `--filter=blob:none` |
 | `sync` | `-blobless` | `false` | Skip Phase 3 blob fetch |
