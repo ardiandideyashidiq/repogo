@@ -85,7 +85,7 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 	// Store resumable state inside the project's own .git directory so
 	// multiple checkouts sharing a remote project name never race.
 	statePath := filepath.Join(cfg.GitDir, StateFilename)
-	env := buildGitEnv(cfg.GitDir, filepath.Join(cfg.ObjDir, "objects"))
+	env := buildGitEnv(cfg.GitDir, filepath.Join(cfg.ObjDir, "objects"), cfg.StallTimeout)
 
 	st := LoadState(statePath, cfg.RemoteName, cfg.Depth, cfg.UseFilter)
 	// Handle depth target changes cleanly so Phase stays consistent.
@@ -560,15 +560,20 @@ func cleanupStaleLocks(gitDir string) {
 	}
 }
 
-func buildGitEnv(gitDir, objectsDir string) []string {
+func buildGitEnv(gitDir, objectsDir string, stallTimeout time.Duration) []string {
 	env := os.Environ()
 	env = append(env,
 		"GIT_DIR="+gitDir,
 		"GIT_OBJECT_DIRECTORY="+objectsDir,
 		"GIT_TERMINAL_PROMPT=0",
-		"GIT_HTTP_LOW_SPEED_LIMIT=1",
-		"GIT_HTTP_LOW_SPEED_TIME=60",
 	)
+	if stallTimeout > 0 {
+		lowSpeedSec := max(int(stallTimeout.Seconds()), 60)
+		env = append(env,
+			"GIT_HTTP_LOW_SPEED_LIMIT=1",
+			fmt.Sprintf("GIT_HTTP_LOW_SPEED_TIME=%d", lowSpeedSec),
+		)
+	}
 	return env
 }
 
