@@ -658,7 +658,10 @@ func pullLFS(
 			_, _ = logW.Write(chunk)
 		}
 	}
-	lfsStallTimeout := max(opts.StallTimeout, 60*time.Second)
+	lfsStallTimeout := opts.StallTimeout
+	if lfsStallTimeout > 0 {
+		lfsStallTimeout = max(lfsStallTimeout, 60*time.Second)
+	}
 	backoff := resumable.InitialBackoff
 	drops := 0
 	for {

@@ -80,7 +80,7 @@ repogo version
 | `init` | `-g` / `-groups` | `default,-mips,-darwin,-notdefault` | Comma-separated manifest groups filter |
 | `init` | `-git-lfs` | `true` | Enable Git LFS support (pull LFS objects during `sync`) |
 | `init` | `-no-repo-verify` | `false` | No-op for compatibility with `git-repo` |
-| `init` / `sync` | `-stall-timeout` | `45s` | Inactivity timeout before terminating a stalled `git` process |
+| `init` / `sync` | `-stall-timeout` | `3m` | Inactivity timeout before terminating a stalled `git` process (`0` = disabled) |
 | `sync` | `-j` | `nproc` (all CPUs) | Concurrent project workers |
 | `sync` | `-depth` | `1` | Shallow depth (`-depth 1` is default & ignored) |
 | `sync` | `-unshallow` | `false` | Fetch full history (unshallow existing shallow repos) |

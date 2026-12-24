@@ -114,7 +114,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fsFlags.StringVar(&groups, "groups", manifest.DefaultGroups, "manifest groups filter (alias for -g)")
 	gitLFS := fsFlags.Bool("git-lfs", true, "enable Git LFS support (pull LFS objects during sync)")
 	_ = fsFlags.Bool("no-repo-verify", false, "no-op for compatibility with git-repo")
-	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
+	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout (0 = disabled)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return err
@@ -257,7 +257,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fsFlags.StringVar(&groups, "g", "", "manifest groups filter (overrides init setting)")
 	fsFlags.StringVar(&groups, "groups", "", "manifest groups filter (alias for -g)")
 	gitLFS := fsFlags.Bool("git-lfs", true, "enable Git LFS object pulls (overrides init setting)")
-	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout")
+	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout (0 = disabled)")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
 	wantBlobless := fsFlags.Bool("blobless", false, "skip Phase 3 blob fetch (keep partial blobless clone)")

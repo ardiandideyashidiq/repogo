@@ -67,8 +67,9 @@ func Fetch(ctx context.Context, cfg Config) (*State, error) {
 	if cfg.LogWriter == nil {
 		cfg.LogWriter = io.Discard
 	}
-	if cfg.StallTimeout <= 0 {
-		cfg.StallTimeout = gitexec.DefaultStallTimeout
+	// StallTimeout <= 0 disables the stall watchdog.
+	if cfg.StallTimeout < 0 {
+		cfg.StallTimeout = 0
 	}
 	execFn := cfg.Runner
 	if execFn == nil {
@@ -504,9 +505,13 @@ func listMissingBlobs(
 	seen := make(map[string]struct{})
 	var missing []string
 
+	listTimeout := timeout
+	if listTimeout > 0 {
+		listTimeout = max(listTimeout, 60*time.Second)
+	}
 	res, err := streamFn(ctx, args, gitexec.Options{
 		Env:          env,
-		StallTimeout: max(timeout, 60*time.Second),
+		StallTimeout: listTimeout,
 	}, func(line string) {
 		if !strings.HasPrefix(line, "?") {
 			return

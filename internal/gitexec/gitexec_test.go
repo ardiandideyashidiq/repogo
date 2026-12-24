@@ -37,6 +37,20 @@ func TestRunWithWatchdogTerminatesStall(t *testing.T) {
 	}
 }
 
+func TestRunWithWatchdogDisabledWhenZero(t *testing.T) {
+	res, err := RunWithWatchdog(
+		context.Background(),
+		[]string{"-c", "alias.wait=!sleep 0.2", "wait"},
+		Options{StallTimeout: 0},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error with StallTimeout=0: %v", err)
+	}
+	if res.Stalled || res.ExitCode != 0 {
+		t.Fatalf("expected clean exit with watchdog disabled, got %+v", res)
+	}
+}
+
 func TestRunWithWatchdogHonorsParentCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()

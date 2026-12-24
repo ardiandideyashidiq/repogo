@@ -17,7 +17,8 @@ import (
 const (
 	// DefaultStallTimeout is the default inactivity window before a git
 	// subprocess group is terminated and treated as a stalled connection.
-	DefaultStallTimeout = 45 * time.Second
+	// Set to 0 to disable the stall watchdog.
+	DefaultStallTimeout = 3 * time.Minute
 
 	// DefaultWaitDelay caps how long Go waits to close inherited pipes after
 	// canceling a subprocess.
@@ -101,19 +102,19 @@ func RunWithWatchdog(ctx context.Context, args []string, opts Options) (Result, 
 		ctx = context.TODO()
 	}
 	timeout := opts.StallTimeout
-	if timeout <= 0 {
-		timeout = DefaultStallTimeout
-	}
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var stalled atomic.Bool
-	timer := time.AfterFunc(timeout, func() {
-		stalled.Store(true)
-		cancel()
-	})
-	defer timer.Stop()
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() {
+			stalled.Store(true)
+			cancel()
+		})
+		defer timer.Stop()
+	}
 
 	cmd := exec.CommandContext(watchCtx, "git", args...)
 	cmd.Dir = opts.Dir
@@ -144,7 +145,9 @@ func RunWithWatchdog(ctx context.Context, args []string, opts Options) (Result, 
 		for {
 			n, err := pr.Read(tmp)
 			if n > 0 {
-				timer.Reset(timeout)
+				if timer != nil {
+					timer.Reset(timeout)
+				}
 				_, _ = tail.Write(tmp[:n])
 				if opts.OnProgress != nil {
 					opts.OnProgress(tmp[:n])
@@ -195,19 +198,19 @@ func RunStream(
 		ctx = context.TODO()
 	}
 	timeout := opts.StallTimeout
-	if timeout <= 0 {
-		timeout = DefaultStallTimeout
-	}
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var stalled atomic.Bool
-	timer := time.AfterFunc(timeout, func() {
-		stalled.Store(true)
-		cancel()
-	})
-	defer timer.Stop()
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() {
+			stalled.Store(true)
+			cancel()
+		})
+		defer timer.Stop()
+	}
 
 	cmd := exec.CommandContext(watchCtx, "git", args...)
 	cmd.Dir = opts.Dir
@@ -234,7 +237,9 @@ func RunStream(
 	scanner := bufio.NewScanner(stdoutPipe)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
-		timer.Reset(timeout)
+		if timer != nil {
+			timer.Reset(timeout)
+		}
 		if onLine != nil {
 			onLine(scanner.Text())
 		}
