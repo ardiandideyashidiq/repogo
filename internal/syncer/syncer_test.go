@@ -252,6 +252,19 @@ func copyDir(src, dst string) error {
 	})
 }
 
+func TestIsLFSUnsupportedError(t *testing.T) {
+	aospErr := "batch response: Client error from HTTP 405\nFailed to fetch some objects from 'https://android.googlesource.com/platform/external/rust/android-crates-io.git/info/lfs'"
+	if !isLFSUnsupportedError(aospErr) {
+		t.Fatalf("expected HTTP 405 to be treated as LFS unsupported")
+	}
+	if !isLFSUnsupportedError("server returned HTTP 501 Not Implemented") {
+		t.Fatalf("expected HTTP 501 to be treated as LFS unsupported")
+	}
+	if isLFSUnsupportedError("connection reset by peer") {
+		t.Fatalf("expected connection reset NOT to be treated as LFS unsupported")
+	}
+}
+
 func TestSafeJoinRejectsTraversal(t *testing.T) {
 	root := t.TempDir()
 	if _, err := safeJoin(root, "../escape"); err == nil {

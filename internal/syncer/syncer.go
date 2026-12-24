@@ -687,6 +687,12 @@ func pullLFS(
 		} else if detail == "" && err != nil {
 			detail = err.Error()
 		}
+		if !res.Stalled && isLFSUnsupportedError(detail) {
+			if !opts.Quiet {
+				_, _ = fmt.Fprintf(logW, "[%s] warning: remote does not support Git LFS; skipping LFS pull\n", p.Path)
+			}
+			return drops, nil
+		}
 		if !res.Stalled && resumable.Classify(res.Output, res.ExitCode) == resumable.KindFatal {
 			return drops, fmt.Errorf("git lfs pull %s: %s", p.Path, detail)
 		}
@@ -708,6 +714,14 @@ func pullLFS(
 		}
 		backoff = resumable.NextBackoff(backoff)
 	}
+}
+
+func isLFSUnsupportedError(output string) bool {
+	low := strings.ToLower(output)
+	return strings.Contains(low, "http 405") ||
+		strings.Contains(low, "method not allowed") ||
+		strings.Contains(low, "http 501") ||
+		strings.Contains(low, "not implemented")
 }
 
 // startHeartbeat periodically calls onTick with elapsed time until the
