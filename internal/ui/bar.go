@@ -33,13 +33,16 @@ type Bar struct {
 	rows int
 	cols int
 
-	total     int
-	done      int
-	active    int
-	failed    int
-	retries   int
-	startedAt time.Time
-	speedFn   func() float64
+	total          int
+	done           int
+	skipped        int
+	active         int
+	failed         int
+	retries        int
+	startedAt      time.Time
+	speedFn        func() float64
+	recentDone     []time.Time
+	activeStarted  time.Time
 
 	winchCh chan os.Signal
 	stopCh  chan struct{}
@@ -169,12 +172,76 @@ func (b *Bar) SetSpeedProvider(fn func() float64) {
 	b.speedFn = fn
 }
 
+// RecordDone records a single project completion for ETA estimation.
+// Fast-skipped projects are excluded from the ETA rate so resuming a partial
+// workspace does not produce wildly optimistic estimates.
+func (b *Bar) RecordDone(skipped bool) {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if skipped {
+		b.skipped++
+		return
+	}
+	if b.activeStarted.IsZero() {
+		b.activeStarted = b.startedAt
+	}
+	b.recentDone = append(b.recentDone, now)
+}
+
+func (b *Bar) etaLocked(now time.Time) time.Duration {
+	if b.total <= 0 || b.done >= b.total {
+		return 0
+	}
+	remaining := b.total - b.done
+	workDone := b.done - b.skipped
+	if workDone <= 0 {
+		return -1
+	}
+
+	const etaWindow = 90 * time.Second
+	cutoff := now.Add(-etaWindow)
+	keep := 0
+	for keep < len(b.recentDone) && b.recentDone[keep].Before(cutoff) {
+		keep++
+	}
+	if keep > 0 {
+		copy(b.recentDone, b.recentDone[keep:])
+		b.recentDone = b.recentDone[:len(b.recentDone)-keep]
+	}
+
+	var rate float64
+	if len(b.recentDone) >= 3 {
+		// Use recent non-skipped completion rate so early tiny repos do not
+		// skew the estimate once larger repositories dominate the sync.
+		span := now.Sub(b.recentDone[0]).Seconds()
+		if span < 10 {
+			span = 10
+		}
+		rate = float64(len(b.recentDone)) / span
+	} else {
+		base := b.activeStarted
+		if base.IsZero() {
+			base = b.startedAt
+		}
+		elapsed := now.Sub(base).Seconds()
+		if elapsed > 0 {
+			rate = float64(workDone) / elapsed
+		}
+	}
+	if rate <= 0 {
+		return -1
+	}
+	return time.Duration(float64(remaining)/rate) * time.Second
+}
+
 func (b *Bar) drawLocked() {
+	now := time.Now()
 	var speedBps float64
 	if b.speedFn != nil {
 		speedBps = b.speedFn()
 	}
-	line := FormatBarWithSpeed(b.done, b.total, b.active, b.failed, b.retries, time.Since(b.startedAt), speedBps, b.cols)
+	line := formatBarInternal(b.done, b.total, b.active, b.failed, b.retries, now.Sub(b.startedAt), speedBps, b.etaLocked(now), b.cols)
 	// Save cursor (\x1b7), jump to bottom row, clear line, print bar, restore cursor (\x1b8).
 	_, _ = fmt.Fprintf(b.w, "\x1b7\x1b[%d;1H\x1b[2K%s\x1b8", b.rows, line)
 }
@@ -212,19 +279,28 @@ func FormatBar(done, total, active, failed, retries int, elapsed time.Duration, 
 // FormatBarWithSpeed renders a single-line progress bar with optional live
 // throughput (bytes/sec), elapsed time, ETA, and retries fitting within maxCols.
 func FormatBarWithSpeed(done, total, active, failed, retries int, elapsed time.Duration, speedBps float64, maxCols int) string {
+	eta := time.Duration(-1)
+	if total > 0 && done >= total {
+		eta = 0
+	} else if done > 0 && done < total && elapsed > 0 {
+		rate := float64(done) / elapsed.Seconds()
+		if rate > 0 {
+			eta = time.Duration(float64(total-done)/rate) * time.Second
+		}
+	}
+	return formatBarInternal(done, total, active, failed, retries, elapsed, speedBps, eta, maxCols)
+}
+
+func formatBarInternal(done, total, active, failed, retries int, elapsed time.Duration, speedBps float64, eta time.Duration, maxCols int) string {
 	pct := 0
 	if total > 0 {
 		pct = min(100, done*100/total)
 	}
 	etaStr := "--:--"
-	if done > 0 && done < total && elapsed > 0 {
-		rate := float64(done) / elapsed.Seconds()
-		if rate > 0 {
-			rem := time.Duration(float64(total-done)/rate) * time.Second
-			etaStr = formatClock(rem)
-		}
-	} else if total > 0 && done >= total {
+	if total > 0 && done >= total {
 		etaStr = "00:00"
+	} else if eta >= 0 {
+		etaStr = "~" + formatClock(eta)
 	}
 
 	prefix := fmt.Sprintf("[%d/%d] ", done, total)

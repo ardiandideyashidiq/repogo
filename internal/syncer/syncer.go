@@ -157,6 +157,7 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 			if err != nil {
 				failedCount.Add(1)
 			}
+			bar.RecordDone(skipped)
 			updateBar()
 		}(i, proj)
 	}
