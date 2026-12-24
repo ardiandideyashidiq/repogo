@@ -33,16 +33,15 @@ type Bar struct {
 	rows int
 	cols int
 
-	total          int
-	done           int
-	skipped        int
-	active         int
-	failed         int
-	retries        int
-	startedAt      time.Time
-	speedFn        func() float64
-	recentDone     []time.Time
-	activeStarted  time.Time
+	total         int
+	done          int
+	skipped       int
+	active        int
+	failed        int
+	retries       int
+	startedAt     time.Time
+	recentDone    []time.Time
+	activeStarted time.Time
 
 	winchCh chan os.Signal
 	stopCh  chan struct{}
@@ -164,14 +163,6 @@ func (b *Bar) Update(done, active, failed, retries int) {
 	}
 }
 
-// SetSpeedProvider registers a callback returning live aggregate download
-// speed in bytes/sec to display in the bottom progress bar.
-func (b *Bar) SetSpeedProvider(fn func() float64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.speedFn = fn
-}
-
 // RecordDone records a single project completion for ETA estimation.
 // Fast-skipped projects are excluded from the ETA rate so resuming a partial
 // workspace does not produce wildly optimistic estimates.
@@ -237,11 +228,7 @@ func (b *Bar) etaLocked(now time.Time) time.Duration {
 
 func (b *Bar) drawLocked() {
 	now := time.Now()
-	var speedBps float64
-	if b.speedFn != nil {
-		speedBps = b.speedFn()
-	}
-	line := formatBarInternal(b.done, b.total, b.active, b.failed, b.retries, now.Sub(b.startedAt), speedBps, b.etaLocked(now), b.cols)
+	line := formatBarInternal(b.done, b.total, b.active, b.failed, b.retries, now.Sub(b.startedAt), b.etaLocked(now), b.cols)
 	// Save cursor (\x1b7), jump to bottom row, clear line, print bar, restore cursor (\x1b8).
 	_, _ = fmt.Fprintf(b.w, "\x1b7\x1b[%d;1H\x1b[2K%s\x1b8", b.rows, line)
 }
@@ -273,12 +260,6 @@ func (b *Bar) Close() {
 // FormatBar renders a single-line progress bar with elapsed time, ETA, and
 // retries fitting within maxCols.
 func FormatBar(done, total, active, failed, retries int, elapsed time.Duration, maxCols int) string {
-	return FormatBarWithSpeed(done, total, active, failed, retries, elapsed, 0, maxCols)
-}
-
-// FormatBarWithSpeed renders a single-line progress bar with optional live
-// throughput (bytes/sec), elapsed time, ETA, and retries fitting within maxCols.
-func FormatBarWithSpeed(done, total, active, failed, retries int, elapsed time.Duration, speedBps float64, maxCols int) string {
 	eta := time.Duration(-1)
 	if total > 0 && done >= total {
 		eta = 0
@@ -288,10 +269,10 @@ func FormatBarWithSpeed(done, total, active, failed, retries int, elapsed time.D
 			eta = time.Duration(float64(total-done)/rate) * time.Second
 		}
 	}
-	return formatBarInternal(done, total, active, failed, retries, elapsed, speedBps, eta, maxCols)
+	return formatBarInternal(done, total, active, failed, retries, elapsed, eta, maxCols)
 }
 
-func formatBarInternal(done, total, active, failed, retries int, elapsed time.Duration, speedBps float64, eta time.Duration, maxCols int) string {
+func formatBarInternal(done, total, active, failed, retries int, elapsed time.Duration, eta time.Duration, maxCols int) string {
 	pct := 0
 	if total > 0 {
 		pct = min(100, done*100/total)
@@ -304,12 +285,8 @@ func formatBarInternal(done, total, active, failed, retries int, elapsed time.Du
 	}
 
 	prefix := fmt.Sprintf("[%d/%d] ", done, total)
-	speedPart := ""
-	if speedBps > 0 {
-		speedPart = " | " + formatSpeed(speedBps)
-	}
-	suffix := fmt.Sprintf(" %d%% | act:%d fail:%d ret:%d%s | %s ETA %s",
-		pct, active, failed, retries, speedPart, formatClock(elapsed), etaStr)
+	suffix := fmt.Sprintf(" %d%% | act:%d fail:%d ret:%d | %s ETA %s",
+		pct, active, failed, retries, formatClock(elapsed), etaStr)
 
 	barWidth := 20
 	if maxCols > 0 {
@@ -328,19 +305,6 @@ func formatBarInternal(done, total, active, failed, retries int, elapsed time.Du
 	}
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 	return truncate(prefix+bar+suffix, maxCols)
-}
-
-func formatSpeed(bps float64) string {
-	switch {
-	case bps >= 1024*1024*1024:
-		return fmt.Sprintf("%.2f GiB/s", bps/(1024*1024*1024))
-	case bps >= 1024*1024:
-		return fmt.Sprintf("%.2f MiB/s", bps/(1024*1024))
-	case bps >= 1024:
-		return fmt.Sprintf("%.1f KiB/s", bps/1024)
-	default:
-		return fmt.Sprintf("%.0f B/s", bps)
-	}
 }
 
 func formatClock(d time.Duration) string {

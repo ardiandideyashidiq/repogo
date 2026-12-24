@@ -99,9 +99,6 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 	var speedStats resumable.SpeedStats
 
 	bar := ui.NewBar(opts.LogWriter, len(m.Projects), !opts.Quiet && !opts.NoProgress)
-	bar.SetSpeedProvider(func() float64 {
-		return speedStats.ActiveBps(3 * time.Second)
-	})
 	bar.Start()
 	defer bar.Close()
 
@@ -145,7 +142,6 @@ func Sync(ctx context.Context, m *manifest.Manifest, opts Options) (*Summary, er
 			defer func() { <-sem }()
 
 			skipped, drops, err := syncOne(ctx, opts.TopDir, p, opts, bar, &speedStats, onRetry)
-			speedStats.ClearProject(p.Path)
 			summary.Results[idx] = ProjectResult{
 				Project:       p,
 				Skipped:       skipped,
