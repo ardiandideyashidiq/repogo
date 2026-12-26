@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -43,6 +45,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = runInit(ctx, args[1:], stdout, stderr)
 	case "sync":
 		err = runSync(ctx, args[1:], stdout, stderr)
+	case "manifest":
+		err = runManifest(ctx, args[1:], stdout, stderr)
 	case "status":
 		err = runStatus(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -86,6 +90,7 @@ func printUsage(w io.Writer) {
 Commands:
   init      Initialize .repo/manifests from a manifest repository
   sync      Sync all projects with sabr-inspired resumable chunked fetches
+  manifest  Print the current manifest XML (supports -o and -r)
   status    Show projects with in-progress resumable state
   version   Print repogo version information
 `)
@@ -385,6 +390,225 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	return err
 }
 
+func runManifest(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fsFlags := flag.NewFlagSet("manifest", flag.ContinueOnError)
+	fsFlags.SetOutput(stderr)
+
+	var outputFile string
+	fsFlags.StringVar(&outputFile, "o", "-", "output file path ('-' for stdout)")
+	fsFlags.StringVar(&outputFile, "output-file", "-", "output file path ('-' for stdout)")
+	var revisionAsHEAD bool
+	fsFlags.BoolVar(&revisionAsHEAD, "r", false, "save revisions as current HEAD commit ID")
+	fsFlags.BoolVar(&revisionAsHEAD, "revision-as-HEAD", false, "save revisions as current HEAD commit ID")
+	var groups string
+	fsFlags.StringVar(&groups, "g", "", "manifest groups filter (overrides init setting)")
+	fsFlags.StringVar(&groups, "groups", "", "manifest groups filter (alias for -g)")
+
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	groupsFlagSet := false
+	fsFlags.Visit(func(f *flag.Flag) {
+		if f.Name == "g" || f.Name == "groups" {
+			groupsFlagSet = true
+		}
+	})
+
+	topDir, err := findTopDir()
+	if err != nil {
+		return err
+	}
+
+	manifestName := "default.xml"
+	manifestURL := ""
+	metaGroups := ""
+	if data, err := os.ReadFile(filepath.Join(topDir, ".repo", "repogo.json")); err == nil {
+		var meta initMeta
+		if json.Unmarshal(data, &meta) == nil {
+			if meta.ManifestName != "" {
+				manifestName = meta.ManifestName
+			}
+			manifestURL = meta.URL
+			metaGroups = meta.Groups
+		}
+	}
+
+	effectiveGroups := metaGroups
+	if groupsFlagSet {
+		effectiveGroups = groups
+	} else if effectiveGroups == "" {
+		effectiveGroups = manifest.DefaultGroups
+	}
+
+	manifestPath := filepath.Join(topDir, ".repo", "manifests", manifestName)
+	localManifestsDir := filepath.Join(topDir, ".repo", "local_manifests")
+	m, err := manifest.ParseFileWithOptions(manifestPath, manifest.ParseOptions{
+		ManifestURL:       manifestURL,
+		Groups:            effectiveGroups,
+		LocalManifestsDir: localManifestsDir,
+	})
+	if err != nil {
+		return err
+	}
+
+	var out io.Writer = stdout
+	if outputFile != "" && outputFile != "-" {
+		if err := os.MkdirAll(filepath.Dir(outputFile), 0o755); err != nil {
+			return fmt.Errorf("create output directory: %w", err)
+		}
+		f, err := os.Create(outputFile)
+		if err != nil {
+			return fmt.Errorf("create output file %s: %w", outputFile, err)
+		}
+		defer func() { _ = f.Close() }()
+		out = f
+	}
+
+	return writeManifestXML(ctx, out, stderr, topDir, m, revisionAsHEAD)
+}
+
+func writeManifestXML(ctx context.Context, w, stderr io.Writer, topDir string, m *manifest.Manifest, revisionAsHEAD bool) error {
+	if _, err := io.WriteString(w, xml.Header); err != nil {
+		return err
+	}
+	enc := xml.NewEncoder(w)
+	enc.Indent("", "  ")
+
+	if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "manifest"}}); err != nil {
+		return err
+	}
+
+	// Remotes sorted by name.
+	remoteNames := make([]string, 0, len(m.Remotes))
+	for name := range m.Remotes {
+		remoteNames = append(remoteNames, name)
+	}
+	sort.Strings(remoteNames)
+	for _, name := range remoteNames {
+		r := m.Remotes[name]
+		attrs := []xml.Attr{
+			{Name: xml.Name{Local: "name"}, Value: r.Name},
+			{Name: xml.Name{Local: "fetch"}, Value: r.Fetch},
+		}
+		if r.Revision != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "revision"}, Value: r.Revision})
+		}
+		if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "remote"}, Attr: attrs}); err != nil {
+			return err
+		}
+		if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "remote"}}); err != nil {
+			return err
+		}
+	}
+
+	// Default element if any field is set.
+	if m.Default.Remote != "" || m.Default.Revision != "" || m.Default.SyncC != "" || m.Default.CloneDepth != "" {
+		var attrs []xml.Attr
+		if m.Default.Remote != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "remote"}, Value: m.Default.Remote})
+		}
+		if m.Default.Revision != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "revision"}, Value: m.Default.Revision})
+		}
+		if m.Default.SyncC != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "sync-c"}, Value: m.Default.SyncC})
+		}
+		if m.Default.CloneDepth != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "clone-depth"}, Value: m.Default.CloneDepth})
+		}
+		if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "default"}, Attr: attrs}); err != nil {
+			return err
+		}
+		if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "default"}}); err != nil {
+			return err
+		}
+	}
+
+	// Projects sorted by path.
+	projects := make([]manifest.Project, len(m.Projects))
+	copy(projects, m.Projects)
+	sort.Slice(projects, func(i, j int) bool {
+		return projects[i].Path < projects[j].Path
+	})
+
+	for _, p := range projects {
+		rev := p.Revision
+		upstream := ""
+		if revisionAsHEAD {
+			repoDir := filepath.Join(topDir, p.Path)
+			cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD")
+			if raw, err := cmd.Output(); err == nil {
+				if sha := strings.TrimSpace(string(raw)); sha != "" {
+					if rev != "" && rev != sha {
+						upstream = rev
+					}
+					rev = sha
+				}
+			} else if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "repogo: warning: could not resolve HEAD for %s\n", p.Path)
+			}
+		}
+
+		attrs := []xml.Attr{
+			{Name: xml.Name{Local: "name"}, Value: p.Name},
+			{Name: xml.Name{Local: "path"}, Value: p.Path},
+		}
+		if p.RemoteName != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "remote"}, Value: p.RemoteName})
+		}
+		if rev != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "revision"}, Value: rev})
+		}
+		if upstream != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "upstream"}, Value: upstream})
+		}
+		if p.Groups != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "groups"}, Value: p.Groups})
+		}
+
+		if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "project"}, Attr: attrs}); err != nil {
+			return err
+		}
+		for _, cf := range p.CopyFiles {
+			cfAttrs := []xml.Attr{
+				{Name: xml.Name{Local: "src"}, Value: cf.Src},
+				{Name: xml.Name{Local: "dest"}, Value: cf.Dest},
+			}
+			if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "copyfile"}, Attr: cfAttrs}); err != nil {
+				return err
+			}
+			if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "copyfile"}}); err != nil {
+				return err
+			}
+		}
+		for _, lf := range p.LinkFiles {
+			lfAttrs := []xml.Attr{
+				{Name: xml.Name{Local: "src"}, Value: lf.Src},
+				{Name: xml.Name{Local: "dest"}, Value: lf.Dest},
+			}
+			if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "linkfile"}, Attr: lfAttrs}); err != nil {
+				return err
+			}
+			if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "linkfile"}}); err != nil {
+				return err
+			}
+		}
+		if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "project"}}); err != nil {
+			return err
+		}
+	}
+
+	if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: "manifest"}}); err != nil {
+		return err
+	}
+	if err := enc.Flush(); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\n")
+	return err
+}
+
 func runStatus(args []string, stdout, stderr io.Writer) error {
 	fsFlags := flag.NewFlagSet("status", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
@@ -463,10 +687,24 @@ func ensureRepoCompat(topDir, manifestName string) error {
 		}
 	}
 
-	// 3. Create a lightweight .repo/repo/repo shim if missing.
+	// 3. Create a lightweight Python 3 .repo/repo/repo shim if missing, or
+	// upgrade an older repogo-generated shell shim so `python3 .repo/repo/repo`
+	// invocations in Android builds work properly.
 	shimDir := filepath.Join(repoRoot, "repo")
 	shimPath := filepath.Join(shimDir, "repo")
+	const shimMarker = "# Generated by repogo for git-repo layout compatibility."
+	needWrite := false
 	if _, err := os.Lstat(shimPath); os.IsNotExist(err) {
+		needWrite = true
+	} else if err == nil {
+		if existing, rerr := os.ReadFile(shimPath); rerr == nil {
+			content := string(existing)
+			if strings.HasPrefix(content, "#!/bin/sh\n") && strings.Contains(content, shimMarker) {
+				needWrite = true
+			}
+		}
+	}
+	if needWrite {
 		if err := os.MkdirAll(shimDir, 0o755); err != nil {
 			return fmt.Errorf("create .repo/repo: %w", err)
 		}
@@ -474,7 +712,7 @@ func ensureRepoCompat(topDir, manifestName string) error {
 		if err != nil {
 			exePath = "repogo"
 		}
-		shim := fmt.Sprintf("#!/bin/sh\n# Generated by repogo for git-repo layout compatibility.\nif command -v repogo >/dev/null 2>&1; then\n  exec repogo \"$@\"\nfi\nexec %q \"$@\"\n", exePath)
+		shim := fmt.Sprintf("#!/usr/bin/env python3\n%s\nimport os\nimport shutil\nimport sys\n\nrepogo = shutil.which(\"repogo\") or %q\nos.execv(repogo, [repogo] + sys.argv[1:])\n", shimMarker, exePath)
 		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
 			return fmt.Errorf("create .repo/repo/repo shim: %w", err)
 		}
