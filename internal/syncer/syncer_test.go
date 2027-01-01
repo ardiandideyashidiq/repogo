@@ -274,3 +274,194 @@ func TestSafeJoinRejectsTraversal(t *testing.T) {
 		t.Fatalf("expected absolute path error")
 	}
 }
+
+func TestParseLSRemoteOIDAndImmutable(t *testing.T) {
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+
+	if got := parseLSRemoteOID(sha1+"\trefs/heads/main\n", "refs/heads/main"); got != sha1 {
+		t.Fatalf("branch OID = %q, want %q", got, sha1)
+	}
+	tagOut := sha1 + "\trefs/tags/v1.0\n" + sha2 + "\trefs/tags/v1.0^{}\n"
+	if got := parseLSRemoteOID(tagOut, "refs/tags/v1.0"); got != sha2 {
+		t.Fatalf("annotated tag peeled OID = %q, want %q", got, sha2)
+	}
+	if got := lsRemoteRef("main"); got != "refs/heads/main" {
+		t.Fatalf("lsRemoteRef(main) = %q, want refs/heads/main", got)
+	}
+	if got := lsRemoteRef(sha1); got != "" {
+		t.Fatalf("lsRemoteRef(sha) = %q, want empty", got)
+	}
+	if !isImmutableRevision(sha1) || !isImmutableRevision("refs/tags/v1.0") {
+		t.Fatalf("expected SHA and tag to be immutable")
+	}
+	if isImmutableRevision("main") || isImmutableRevision("refs/heads/main") {
+		t.Fatalf("expected branch not to be immutable")
+	}
+}
+
+func TestSyncDetectsBranchUpdatesAndResumesBySession(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	bareDir := filepath.Join(tmp, "origin.git")
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+
+	runGit(t, srcDir, "init", "-b", "main")
+	runGit(t, srcDir, "config", "user.email", "test@example.com")
+	runGit(t, srcDir, "config", "user.name", "Tester")
+	if err := os.WriteFile(filepath.Join(srcDir, "file.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, srcDir, "add", "file.txt")
+	runGit(t, srcDir, "commit", "-m", "v1")
+	oidV1 := runGit(t, srcDir, "rev-parse", "HEAD")
+
+	runGit(t, tmp, "clone", "--bare", srcDir, bareDir)
+
+	m := &manifest.Manifest{
+		Projects: []manifest.Project{
+			{
+				Name:       "demo/proj",
+				Path:       "demo/proj",
+				RemoteName: "origin",
+				RemoteURL:  "file://" + bareDir,
+				Revision:   "main",
+			},
+		},
+	}
+
+	// 1. Initial sync (session s1).
+	summary, err := Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		CheckUpdates: true,
+		SessionID:    "s1",
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil || summary.Skipped != 0 {
+		t.Fatalf("initial sync: summary=%+v err=%v", summary, err)
+	}
+
+	// 2. Push a new commit to the bare repo.
+	if err := os.WriteFile(filepath.Join(srcDir, "file.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, srcDir, "add", "file.txt")
+	runGit(t, srcDir, "commit", "-m", "v2")
+	oidV2 := runGit(t, srcDir, "rev-parse", "HEAD")
+	runGit(t, srcDir, "push", bareDir, "main")
+
+	// 3. Resuming the SAME session (s1) must fast-skip with 0 network checks.
+	wt := filepath.Join(wsDir, "demo", "proj")
+	summary, err = Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		CheckUpdates: true,
+		SessionID:    "s1",
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil || summary.Skipped != 1 {
+		t.Fatalf("expected resume fast-skip, got summary=%+v err=%v", summary, err)
+	}
+	if got := runGit(t, wt, "rev-parse", "HEAD"); got != oidV1 {
+		t.Fatalf("HEAD changed during same-session resume: got %s, want %s", got, oidV1)
+	}
+
+	// 4. Starting a NEW session (s2) with CheckUpdates must detect v2 and fetch it.
+	summary, err = Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		CheckUpdates: true,
+		SessionID:    "s2",
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil || summary.Skipped != 0 {
+		t.Fatalf("expected update fetch on new session, got summary=%+v err=%v", summary, err)
+	}
+	if got := runGit(t, wt, "rev-parse", "HEAD"); got != oidV2 {
+		t.Fatalf("HEAD after update = %s, want %s", got, oidV2)
+	}
+
+	// 5. Another NEW session (s3) with no upstream change must skip without overwriting local edits.
+	if err := os.WriteFile(filepath.Join(wt, "file.txt"), []byte("local-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	summary, err = Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		CheckUpdates: true,
+		SessionID:    "s3",
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil || summary.Skipped != 1 {
+		t.Fatalf("expected up-to-date skip on s3, got summary=%+v err=%v", summary, err)
+	}
+	gotContent, _ := os.ReadFile(filepath.Join(wt, "file.txt"))
+	if string(gotContent) != "local-edit\n" {
+		t.Fatalf("expected local edit preserved when up-to-date, got %q", string(gotContent))
+	}
+}
+
+func TestSyncAdoptsExistingRepoCheckout(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	bareDir := filepath.Join(tmp, "origin.git")
+	wsDir := filepath.Join(tmp, "ws")
+	wt := filepath.Join(wsDir, "demo", "proj")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(filepath.Dir(wt), 0o755)
+
+	runGit(t, srcDir, "init", "-b", "main")
+	runGit(t, srcDir, "config", "user.email", "test@example.com")
+	runGit(t, srcDir, "config", "user.name", "Tester")
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, srcDir, "add", "a.txt")
+	runGit(t, srcDir, "commit", "-m", "init")
+	runGit(t, tmp, "clone", "--bare", srcDir, bareDir)
+
+	// Simulate an existing checkout created by git-repo (no repo-synced.json).
+	runGit(t, filepath.Dir(wt), "clone", "file://"+bareDir, wt)
+	if err := os.WriteFile(filepath.Join(wt, "a.txt"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &manifest.Manifest{
+		Projects: []manifest.Project{
+			{
+				Name:       "demo/proj",
+				Path:       "demo/proj",
+				RemoteName: "origin",
+				RemoteURL:  "file://" + bareDir,
+				Revision:   "main",
+			},
+		},
+	}
+
+	summary, err := Sync(context.Background(), m, Options{
+		TopDir:       wsDir,
+		Jobs:         1,
+		UseFilter:    false,
+		CheckUpdates: true,
+		SessionID:    "adopt-1",
+		StallTimeout: 15 * time.Second,
+	})
+	if err != nil || summary.Skipped != 1 {
+		t.Fatalf("expected adoption skip, got summary=%+v err=%v", summary, err)
+	}
+	// Local modification must remain untouched and marker must now exist.
+	gotContent, _ := os.ReadFile(filepath.Join(wt, "a.txt"))
+	if string(gotContent) != "local\n" {
+		t.Fatalf("expected local edit preserved on adopt, got %q", string(gotContent))
+	}
+	if _, err := os.Stat(filepath.Join(wt, ".git", syncedMarkerFile)); err != nil {
+		t.Fatalf("expected synced marker written on adopt: %v", err)
+	}
+}

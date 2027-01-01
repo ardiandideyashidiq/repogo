@@ -30,6 +30,8 @@ type Options struct {
 	Prune        bool
 	GitLFS       bool
 	UseFilter    bool
+	CheckUpdates bool   // run lightweight ls-remote check for mutable refs (branches)
+	SessionID    string // current sync session ID so resumed runs fast-skip completed projects
 	StallTimeout time.Duration
 	MaxRetries   int
 	Quiet        bool
@@ -182,19 +184,29 @@ type syncedMarker struct {
 	Depth     int    `json:"depth"` // 0 = full history
 	GitLFS    bool   `json:"git_lfs,omitempty"`
 	TargetOID string `json:"target_oid,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
 }
 
-func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantGitLFS bool) bool {
-	// Never skip if an incomplete resumable state exists.
-	if _, err := os.Stat(filepath.Join(gitDir, resumable.StateFilename)); err == nil {
-		return false
-	}
+func readSyncedMarker(gitDir string) (syncedMarker, bool) {
 	data, err := os.ReadFile(filepath.Join(gitDir, syncedMarkerFile))
 	if err != nil {
-		return false
+		return syncedMarker{}, false
 	}
 	var m syncedMarker
 	if err := json.Unmarshal(data, &m); err != nil {
+		return syncedMarker{}, false
+	}
+	return m, true
+}
+
+func hasResumableState(gitDir string) bool {
+	_, err := os.Stat(filepath.Join(gitDir, resumable.StateFilename))
+	return err == nil
+}
+
+func markerMatches(gitDir string, m syncedMarker, p manifest.Project, wantDepth int, wantGitLFS bool) bool {
+	// Never skip if an incomplete resumable state exists.
+	if hasResumableState(gitDir) {
 		return false
 	}
 	if m.RemoteURL != p.RemoteURL || m.Revision != p.Revision {
@@ -209,6 +221,190 @@ func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantGitLFS bo
 	if wantGitLFS && !m.GitLFS {
 		return false
 	}
+	return true
+}
+
+func canFastSkip(gitDir string, p manifest.Project, wantDepth int, wantGitLFS bool) bool {
+	m, ok := readSyncedMarker(gitDir)
+	if !ok {
+		return false
+	}
+	return markerMatches(gitDir, m, p, wantDepth, wantGitLFS)
+}
+
+func isImmutableRevision(rev string) bool {
+	rev = strings.TrimSpace(rev)
+	return isCommitSHA(rev) || strings.HasPrefix(rev, "refs/tags/")
+}
+
+func lsRemoteRef(rev string) string {
+	rev = strings.TrimSpace(rev)
+	if rev == "" || isCommitSHA(rev) {
+		return ""
+	}
+	if strings.HasPrefix(rev, "refs/") {
+		return rev
+	}
+	return "refs/heads/" + rev
+}
+
+func parseLSRemoteOID(output, ref string) string {
+	peeled := ref + "^{}"
+	var directOID string
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		oid, name := fields[0], fields[1]
+		if !isCommitSHA(oid) {
+			continue
+		}
+		if name == peeled {
+			return oid
+		}
+		if name == ref {
+			directOID = oid
+		}
+	}
+	return directOID
+}
+
+// LSRemoteOID queries remoteURL for the commit OID of rev using a lightweight
+// `git ls-remote` call. Returns "" without error when rev cannot be mapped to
+// a remote ref (e.g. empty revision or raw commit SHA).
+func LSRemoteOID(ctx context.Context, dir, remoteURL, rev string, stallTimeout time.Duration) (string, error) {
+	ref := lsRemoteRef(rev)
+	if ref == "" {
+		return "", nil
+	}
+	args := []string{"ls-remote", "--exit-code", remoteURL, ref}
+	if strings.HasPrefix(ref, "refs/tags/") {
+		args = append(args, ref+"^{}")
+	}
+	timeout := stallTimeout
+	if timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+	opts := gitexec.Options{
+		Dir:          dir,
+		Env:          append(os.Environ(), "GIT_TERMINAL_PROMPT=0"),
+		StallTimeout: timeout,
+	}
+	res, err := gitexec.RunWithWatchdog(ctx, args, opts)
+	if err != nil {
+		return "", err
+	}
+	if res.Stalled {
+		return "", fmt.Errorf("ls-remote timed out after %s", timeout.Round(time.Second))
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("ls-remote exited %d: %s", res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	oid := parseLSRemoteOID(res.Output, ref)
+	if oid == "" {
+		return "", fmt.Errorf("ls-remote returned no matching OID for %s", ref)
+	}
+	return oid, nil
+}
+
+func localHeadOID(ctx context.Context, worktree, gitDir string) (string, error) {
+	env := append(os.Environ(), "GIT_DIR="+gitDir)
+	res, err := gitexec.RunWithWatchdog(ctx, []string{"rev-parse", "--verify", "HEAD"}, gitexec.Options{
+		Dir:          worktree,
+		Env:          env,
+		StallTimeout: 10 * time.Second,
+	})
+	if err != nil || res.ExitCode != 0 {
+		return "", fmt.Errorf("rev-parse HEAD failed")
+	}
+	oid := strings.TrimSpace(res.Output)
+	if !isCommitSHA(oid) {
+		return "", fmt.Errorf("invalid HEAD OID %q", oid)
+	}
+	return oid, nil
+}
+
+func localIsShallow(ctx context.Context, worktree, gitDir string) bool {
+	if info, err := os.Stat(filepath.Join(gitDir, "shallow")); err == nil && info.Size() > 0 {
+		return true
+	}
+	env := append(os.Environ(), "GIT_DIR="+gitDir)
+	res, err := gitexec.RunWithWatchdog(ctx, []string{"rev-parse", "--is-shallow-repository"}, gitexec.Options{
+		Dir:          worktree,
+		Env:          env,
+		StallTimeout: 10 * time.Second,
+	})
+	return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Output) == "true"
+}
+
+func remoteURLMatches(ctx context.Context, worktree, remoteName, wantURL string) bool {
+	res, err := gitexec.RunWithWatchdog(ctx, []string{"remote", "get-url", remoteName}, gitexec.Options{
+		Dir:          worktree,
+		StallTimeout: 10 * time.Second,
+	})
+	return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Output) == wantURL
+}
+
+func tryAdoptExisting(
+	ctx context.Context,
+	worktree, gitDir string,
+	p manifest.Project,
+	wantDepth int,
+	wantGitLFS bool,
+	opts Options,
+	vlogf func(string, ...any),
+) bool {
+	// Never adopt when LFS is requested (cannot tell if objects were pulled),
+	// when a resumable fetch is in progress, or when HEAD is missing.
+	if wantGitLFS || hasResumableState(gitDir) {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+		return false
+	}
+	if !remoteURLMatches(ctx, worktree, p.RemoteName, p.RemoteURL) {
+		return false
+	}
+	shallow := localIsShallow(ctx, worktree, gitDir)
+	if shallow && wantDepth != 1 {
+		return false
+	}
+	headOID, err := localHeadOID(ctx, worktree, gitDir)
+	if err != nil {
+		return false
+	}
+
+	targetOID := ""
+	switch {
+	case isCommitSHA(p.Revision):
+		if !strings.EqualFold(headOID, strings.TrimSpace(p.Revision)) {
+			return false
+		}
+		targetOID = headOID
+	case opts.CheckUpdates:
+		remoteOID, lsErr := LSRemoteOID(ctx, worktree, p.RemoteURL, p.Revision, opts.StallTimeout)
+		if lsErr != nil || remoteOID == "" || !strings.EqualFold(headOID, remoteOID) {
+			return false
+		}
+		targetOID = remoteOID
+	default:
+		return false
+	}
+
+	recordedDepth := 0
+	if shallow {
+		recordedDepth = 1
+	}
+	_ = writeSyncedMarker(gitDir, syncedMarker{
+		RemoteURL: p.RemoteURL,
+		Revision:  p.Revision,
+		Depth:     recordedDepth,
+		GitLFS:    false,
+		TargetOID: targetOID,
+		SessionID: opts.SessionID,
+	})
+	vlogf("adopted existing checkout at %s (no re-fetch needed)", targetOID)
 	return true
 }
 
@@ -266,11 +462,46 @@ func syncOne(
 		}
 	}
 
-	// Fast-skip already completed projects with zero network requests so
-	// resuming at e.g. 90% jumps instantly to the remaining 10%.
-	if !opts.Force && canFastSkip(gitDir, p, depth, opts.GitLFS) {
-		vlogf("fast-skip: already synced (use -force to re-sync)")
-		return true, 0, nil
+	// Fast-skip already completed projects with zero network requests when
+	// resuming a session, using -no-check, or pinned to an immutable ref
+	// (commit SHA / tag). For mutable refs (branches) during an update check,
+	// run a cheap `git ls-remote` probe and only re-fetch when the OID moved.
+	if !opts.Force {
+		if marker, ok := readSyncedMarker(gitDir); ok {
+			if markerMatches(gitDir, marker, p, depth, opts.GitLFS) {
+				alreadyChecked := opts.SessionID != "" && marker.SessionID == opts.SessionID
+				if !opts.CheckUpdates || alreadyChecked || isImmutableRevision(p.Revision) {
+					vlogf("fast-skip: already synced (use -force to re-sync)")
+					if opts.SessionID != "" && marker.SessionID != opts.SessionID {
+						marker.SessionID = opts.SessionID
+						_ = writeSyncedMarker(gitDir, marker)
+					}
+					return true, 0, nil
+				}
+
+				remoteOID, lsErr := LSRemoteOID(ctx, worktree, p.RemoteURL, p.Revision, opts.StallTimeout)
+				if lsErr == nil && remoteOID != "" {
+					localOID := marker.TargetOID
+					if localOID == "" {
+						localOID, _ = localHeadOID(ctx, worktree, gitDir)
+					}
+					if localOID != "" && strings.EqualFold(localOID, remoteOID) {
+						vlogf("up-to-date: %s is still %s (skipped)", p.Revision, remoteOID)
+						marker.TargetOID = remoteOID
+						if opts.SessionID != "" {
+							marker.SessionID = opts.SessionID
+						}
+						_ = writeSyncedMarker(gitDir, marker)
+						return true, 0, nil
+					}
+					vlogf("update detected on %s: %s -> %s", p.Revision, localOID, remoteOID)
+				} else if lsErr != nil {
+					vlogf("ls-remote check failed (%v); falling back to sync", lsErr)
+				}
+			}
+		} else if tryAdoptExisting(ctx, worktree, gitDir, p, depth, opts.GitLFS, opts, vlogf) {
+			return true, 0, nil
+		}
 	}
 
 	if err := os.MkdirAll(worktree, 0o755); err != nil {
@@ -405,6 +636,7 @@ func syncOne(
 		Depth:     depth,
 		GitLFS:    opts.GitLFS,
 		TargetOID: targetOID,
+		SessionID: opts.SessionID,
 	})
 	vlogf("sync done in %s (drops=%d)", time.Since(start).Round(time.Millisecond), drops)
 

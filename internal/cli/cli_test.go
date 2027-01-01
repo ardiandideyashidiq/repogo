@@ -170,3 +170,35 @@ func TestWriteManifestXML(t *testing.T) {
 		t.Fatalf("expected warning for missing repo vendor/foo in stderr, got %q", errBuf.String())
 	}
 }
+
+func TestFilterProjectsAndSyncState(t *testing.T) {
+	projects := []manifest.Project{
+		{Name: "platform/build", Path: "build/make"},
+		{Name: "device/foo", Path: "device/foo"},
+		{Name: "vendor/bar", Path: "vendor/bar"},
+	}
+
+	got, err := filterProjects(projects, []string{"./build/make/", "vendor/bar"})
+	if err != nil {
+		t.Fatalf("filterProjects failed: %v", err)
+	}
+	if len(got) != 2 || got[0].Path != "build/make" || got[1].Path != "vendor/bar" {
+		t.Fatalf("unexpected filtered projects: %+v", got)
+	}
+	if _, err := filterProjects(projects, []string{"does/not/exist"}); err == nil {
+		t.Fatalf("expected error for unknown project filter")
+	}
+
+	top := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(top, ".repo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := syncState{SessionID: "abc123", InProgress: true}
+	if err := saveSyncState(top, want); err != nil {
+		t.Fatalf("saveSyncState failed: %v", err)
+	}
+	st, ok := loadSyncState(top)
+	if !ok || st.SessionID != want.SessionID || !st.InProgress {
+		t.Fatalf("loadSyncState mismatch: got (%+v, %t)", st, ok)
+	}
+}

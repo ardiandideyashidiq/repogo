@@ -56,7 +56,13 @@ make compress    # optional UPX LZMA compression (~1.1 MB)
 repogo init -u https://github.com/ardiandideyashidiq/lineage-recovery-manifest.git -b lineage-23.2
 
 # 2. Sync all projects concurrently with resumable fetches (default: depth 1)
+#    After a completed sync, re-running `repogo sync` checks manifests and
+#    uses lightweight `git ls-remote` probes for branch refs only.
 repogo sync -j 4 -stall-timeout 30s
+
+# Optional: sync specific project(s) only, or skip remote update checks
+repogo sync path/to/project
+repogo sync -no-check
 
 # Optional: unshallow existing shallow repos / fetch full history
 repogo sync -unshallow -j 4
@@ -87,6 +93,8 @@ repogo version
 | `sync` | `-g` / `-groups` | *(from `init`)* | Override manifest groups filter (`all` includes everything) |
 | `sync` | `-prune` | `true` | Prune deleted remote-tracking refs during fetch |
 | `sync` | `-force` / `-force-sync` | `false` | Re-sync projects even if already marked complete |
+| `sync` | `-no-check` | `false` | Skip `ls-remote` update checks for already-synced branches (0 network requests) |
+| `sync` | `-l` / `-no-manifest-update` | `false` | Skip updating `.repo/manifests` before syncing |
 | `sync` | `-git-lfs` | `true` *(or from `init`)* | Enable/override Git LFS object pulls (`-git-lfs=false` to disable) |
 | `sync` | `-retries` | `0` | Max transient retries per step (`0` = unlimited) |
 | `sync` | `-no-filter` | `false` | Disable `--filter=blob:none` |

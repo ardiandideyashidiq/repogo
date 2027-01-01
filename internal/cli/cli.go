@@ -248,6 +248,177 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	return nil
 }
 
+type syncState struct {
+	SessionID       string    `json:"session_id"`
+	InProgress      bool      `json:"in_progress"`
+	StartedAt       time.Time `json:"started_at"`
+	LastCompletedAt time.Time `json:"last_completed_at,omitempty"`
+}
+
+const syncStateFile = "repogo-sync.json"
+
+func loadSyncState(topDir string) (syncState, bool) {
+	data, err := os.ReadFile(filepath.Join(topDir, ".repo", syncStateFile))
+	if err != nil {
+		return syncState{}, false
+	}
+	var st syncState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return syncState{}, false
+	}
+	return st, true
+}
+
+func saveSyncState(topDir string, st syncState) error {
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	repoDir := filepath.Join(topDir, ".repo")
+	path := filepath.Join(repoDir, syncStateFile)
+	tmp, err := os.CreateTemp(repoDir, syncStateFile+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func hasAnyResumableState(topDir string, m *manifest.Manifest) bool {
+	for _, p := range m.Projects {
+		statePath := filepath.Join(topDir, filepath.FromSlash(p.Path), ".git", resumable.StateFilename)
+		if _, err := os.Stat(statePath); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func filterProjects(projects []manifest.Project, filters []string) ([]manifest.Project, error) {
+	if len(filters) == 0 {
+		return projects, nil
+	}
+	matched := make([]bool, len(filters))
+	var out []manifest.Project
+	seen := make(map[string]bool)
+	for _, p := range projects {
+		hit := false
+		for i, raw := range filters {
+			f := strings.Trim(strings.TrimPrefix(filepath.ToSlash(raw), "./"), "/")
+			if f == p.Path || f == p.Name {
+				matched[i] = true
+				hit = true
+			}
+		}
+		if hit && !seen[p.Path] {
+			seen[p.Path] = true
+			out = append(out, p)
+		}
+	}
+	for i, ok := range matched {
+		if !ok {
+			return nil, usageError{msg: fmt.Sprintf("project not found in manifest: %s", filters[i])}
+		}
+	}
+	return out, nil
+}
+
+func updateManifestRepo(ctx context.Context, topDir string, meta initMeta, stall time.Duration, stderr io.Writer, quiet bool) {
+	if strings.TrimSpace(meta.URL) == "" || strings.TrimSpace(meta.Branch) == "" {
+		return
+	}
+	manifestsDir := filepath.Join(topDir, ".repo", "manifests")
+	manifestsGitDir := filepath.Join(manifestsDir, ".git")
+	manifestsObjDir := filepath.Join(topDir, ".repo", "project-objects", "manifests.git")
+	sharedObjects := filepath.Join(manifestsObjDir, "objects")
+
+	remoteOID, err := syncer.LSRemoteOID(ctx, manifestsDir, meta.URL, meta.Branch, stall)
+	if err != nil {
+		if !quiet {
+			_, _ = fmt.Fprintf(stderr, "repogo: warning: could not check manifest updates: %v\n", err)
+		}
+		return
+	}
+	if remoteOID == "" {
+		return
+	}
+
+	coEnv := append(os.Environ(),
+		"GIT_DIR="+manifestsGitDir,
+		"GIT_WORK_TREE="+manifestsDir,
+		"GIT_OBJECT_DIRECTORY="+sharedObjects,
+	)
+	localOID := ""
+	if res, err := gitexec.RunWithWatchdog(ctx, []string{"rev-parse", "--verify", "HEAD"}, gitexec.Options{
+		Dir:          manifestsDir,
+		Env:          coEnv,
+		StallTimeout: 10 * time.Second,
+	}); err == nil && res.ExitCode == 0 {
+		localOID = strings.TrimSpace(res.Output)
+	}
+	if localOID != "" && strings.EqualFold(localOID, remoteOID) {
+		return
+	}
+
+	refspec := "+refs/heads/" + meta.Branch + ":refs/remotes/origin/" + meta.Branch
+	st, err := resumable.Fetch(ctx, resumable.Config{
+		ProjectName:  "manifests",
+		GitDir:       manifestsGitDir,
+		ObjDir:       manifestsObjDir,
+		RemoteName:   "origin",
+		RefSpecs:     []string{refspec},
+		Depth:        1,
+		UseFilter:    false,
+		StallTimeout: stall,
+		Quiet:        quiet,
+		LogWriter:    stderr,
+	})
+	if err != nil {
+		if !quiet {
+			_, _ = fmt.Fprintf(stderr, "repogo: warning: failed to update manifests: %v\n", err)
+		}
+		return
+	}
+
+	checkoutTarget := "FETCH_HEAD"
+	if st != nil && st.TargetOID != "" {
+		checkoutTarget = st.TargetOID
+	}
+	if _, err := gitexec.RunWithWatchdog(ctx, []string{"checkout", "--quiet", "--force", checkoutTarget}, gitexec.Options{
+		Dir:          manifestsDir,
+		Env:          coEnv,
+		StallTimeout: 30 * time.Second,
+	}); err != nil {
+		if !quiet {
+			_, _ = fmt.Fprintf(stderr, "repogo: warning: failed to checkout updated manifests: %v\n", err)
+		}
+		return
+	}
+	if !quiet {
+		oldShort, newShort := localOID, remoteOID
+		if len(oldShort) > 8 {
+			oldShort = oldShort[:8]
+		}
+		if len(newShort) > 8 {
+			newShort = newShort[:8]
+		}
+		if oldShort != "" {
+			_, _ = fmt.Fprintf(stderr, "Updated manifests (%s -> %s)\n", oldShort, newShort)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "Updated manifests (%s)\n", newShort)
+		}
+	}
+}
+
 func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defaultJobs := min(max(runtime.NumCPU(), 1), 24)
 
@@ -265,6 +436,10 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fsFlags.StringVar(&groups, "g", "", "manifest groups filter (overrides init setting)")
 	fsFlags.StringVar(&groups, "groups", "", "manifest groups filter (alias for -g)")
 	gitLFS := fsFlags.Bool("git-lfs", true, "enable Git LFS object pulls (overrides init setting)")
+	noCheck := fsFlags.Bool("no-check", false, "skip ls-remote update checks for already-synced branches (0 network requests)")
+	var noManifestUpdate bool
+	fsFlags.BoolVar(&noManifestUpdate, "no-manifest-update", false, "skip updating .repo/manifests before syncing")
+	fsFlags.BoolVar(&noManifestUpdate, "l", false, "skip updating .repo/manifests before syncing (alias for -no-manifest-update)")
 	stall := fsFlags.Duration("stall-timeout", gitexec.DefaultStallTimeout, "git stall watchdog timeout (0 = disabled)")
 	retries := fsFlags.Int("retries", 0, "max transient retries per step (0 = unlimited)")
 	noFilter := fsFlags.Bool("no-filter", false, "disable --filter=blob:none partial clone optimization")
@@ -275,6 +450,8 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
+	projectFilters := fsFlags.Args()
+	isFullSync := len(projectFilters) == 0
 
 	depthFlagSet := false
 	gitLFSFlagSet := false
@@ -303,8 +480,8 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	metaDepth := 1
 	metaGroups := ""
 	metaGitLFS := true
+	var meta initMeta
 	if data, err := os.ReadFile(filepath.Join(topDir, ".repo", "repogo.json")); err == nil {
-		var meta initMeta
 		if json.Unmarshal(data, &meta) == nil {
 			if meta.ManifestName != "" {
 				manifestName = meta.ManifestName
@@ -316,6 +493,13 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 				metaGitLFS = *meta.GitLFS
 			}
 		}
+	}
+
+	prevState, hasPrevState := loadSyncState(topDir)
+	isResume := isFullSync && !force && hasPrevState && prevState.InProgress && prevState.SessionID != ""
+
+	if isFullSync && !isResume && !noManifestUpdate && !*noCheck {
+		updateManifestRepo(ctx, topDir, meta, *stall, stderr, *quiet)
 	}
 
 	effectiveGitLFS := metaGitLFS
@@ -354,6 +538,32 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
+	legacyResume := isFullSync && !hasPrevState && hasAnyResumableState(topDir, m)
+	if !isFullSync {
+		filtered, err := filterProjects(m.Projects, projectFilters)
+		if err != nil {
+			return err
+		}
+		m.Projects = filtered
+	}
+
+	checkUpdates := !*noCheck && !force && !legacyResume
+	sessionID := ""
+	curState := prevState
+	if isFullSync {
+		if isResume {
+			sessionID = prevState.SessionID
+		} else {
+			sessionID = fmt.Sprintf("%d", time.Now().UnixNano())
+			curState = syncState{
+				SessionID:  sessionID,
+				InProgress: true,
+				StartedAt:  time.Now(),
+			}
+			_ = saveSyncState(topDir, curState)
+		}
+	}
+
 	summary, err := syncer.Sync(ctx, m, syncer.Options{
 		TopDir:       topDir,
 		Jobs:         *jobs,
@@ -363,6 +573,8 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Prune:        *prune,
 		GitLFS:       effectiveGitLFS,
 		UseFilter:    !*noFilter,
+		CheckUpdates: checkUpdates,
+		SessionID:    sessionID,
 		StallTimeout: *stall,
 		MaxRetries:   *retries,
 		Quiet:        *quiet,
@@ -370,6 +582,11 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		NoProgress:   *noProgress,
 		LogWriter:    stderr,
 	})
+	if isFullSync && err == nil {
+		curState.InProgress = false
+		curState.LastCompletedAt = time.Now()
+		_ = saveSyncState(topDir, curState)
+	}
 	if summary != nil {
 		_, _ = fmt.Fprintln(stdout, "Sync summary:")
 		_, _ = fmt.Fprintf(stdout, "  Projects : %d/%d succeeded (skipped: %d, failed: %d)\n",
